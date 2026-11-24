@@ -24,9 +24,23 @@ import { Identity, Reticulum, toHex } from "@reticulum/core";
 import { APP_NAME } from "../src/naming.js";
 import { announceIdentity } from "../src/cli/session.js";
 
+/**
+ * Headless Reticulum for these smoketests. @reticulum/core 0.10.0 (RNS 1.6.1
+ * emission defaults) mines an announce proof-of-work stamp inline on the first
+ * `announce()` — minutes of CPU for a value-25.0 stamp. Here the broadcast is a
+ * no-op (no interfaces), so emission is pointless; the statics are process-wide
+ * (`Transport` class attributes), so disable them once on the first instance.
+ */
+function headlessRns() {
+  const rns = new Reticulum({});
+  rns.transport.constructor.STAMP_DESTINATIONS = false;
+  rns.transport.constructor.STAMP_PATH_REQUESTS = false;
+  return rns;
+}
+
 describe("announceIdentity (§11.2.4 announce invariant)", () => {
   it("announces a dacar.node destination bound to the Reticulum without throwing", async () => {
-    const rns = new Reticulum({});
+    const rns = headlessRns();
     const identity = await Identity.generate();
 
     // Regression: with the buggy `Destination.create(name, Destination.IN,
@@ -39,7 +53,7 @@ describe("announceIdentity (§11.2.4 announce invariant)", () => {
   });
 
   it("the announced destination hash matches the canonical dacar.node derivation", async () => {
-    const rns = new Reticulum({});
+    const rns = headlessRns();
     const identity = await Identity.generate();
     const destHash = await announceIdentity(identity, rns);
 
@@ -59,7 +73,7 @@ describe("announceIdentity (§11.2.4 announce invariant)", () => {
   });
 
   it("announces two distinct identities to distinct destination hashes", async () => {
-    const rns = new Reticulum({});
+    const rns = headlessRns();
     const a = await announceIdentity(await Identity.generate(), rns);
     const b = await announceIdentity(await Identity.generate(), rns);
     assert.notEqual(toHex(a), toHex(b));

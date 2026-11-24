@@ -5,11 +5,16 @@ All notable changes to Dacar will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.7.0] - 2026-11-24
 
 ### Changed (JavaScript)
 
 - The `@reticulum/*` dependencies (`core`, `lxmf`, `node`, `rfed`) were bumped in lockstep from `^0.9.3` to `^0.9.8`. `@reticulum/core` 0.9.8 adopts the Python RNS canonical 64-byte private-key export (`X25519_priv ‖ Ed25519_priv`) as the default for `Identity.getPrivateKey()` (previously a reticulum-js-specific 128-byte priv+pub blob), so JS `identity.key` files are now interchangeable with Python Reticulum key files — including the canonical Python CLI's `--identity PATH`. Verified compatibility in both directions: legacy 128-byte key files written by 0.9.3 still load (`Identity.fromBytes` and `loadOrGenerate` accept both formats, identity hash and public key preserved), and JS-written 64-byte files load in Python RNS. No migration is needed; stored operations, keyrings, and wire formats are unaffected (they use public keys and identity hashes, which are unchanged).
+- The `@reticulum/*` dependencies were further bumped in lockstep from `^0.9.8` to `^0.10.0`, adopting reticulum-js's RNS 1.6.1 parity: link MTU discovery is on by default (JS-initiated links now upgrade above 500 bytes over interfaces that can carry larger frames), announce and path-request stamp emission follows the RNS 1.6.1 defaults (stamped announces mined at `DESTINATION_VALUE` 25.0 on first announce and reused), and inbound announce-stamp validation now matches the Python reference's fractional cost grid. Type declarations are platform-agnostic (no `@types/node` needed to consume `@reticulum/core`). No Dacar-level API changes; the full suite passes. Note for test suites: headless `announce()` calls now mine a value-25.0 stamp inline (minutes of CPU) — the JS smoketests disable `Transport.STAMP_DESTINATIONS`/`STAMP_PATH_REQUESTS` process-wide for no-op broadcasts.
+
+### Changed (Python)
+
+- The `rns` dependency floor was bumped from `>=1.5.4` to `>=1.6.1` (matching the @reticulum/* 0.10.0 wire protocol: network stamps, announce-stamp validation, link MTU discovery), and the opt-in `lxmf` transport extra from `>=0.3` to `>=1.3.1` (the first LXMF release requiring `rns>=1.6.1`). Verified against pip `rns` 1.6.1 and `lxmf` 1.3.1; the full Python suite passes.
 
 ## [1.6.1] - 2026-10-10
 
