@@ -30,6 +30,17 @@ export const Action = {
   GRANT: 0x01,
 };
 
+// -- §5.4/§7.4 suite groundwork (SPEC 1.8) -----------------------------------
+/** Suite identifier of the v1 Ed25519 suite; suites ≥ 0x02 travel in the §5.5
+ * versioned envelope and register their own pre-image layouts. */
+export const SUITE_V1 = 0x01;
+/** §7.4: transport-payload candidates longer than this MUST be dropped unread. */
+export const MAX_PAYLOAD_SIZE = 64 * 1024;
+/** §7.4: Segment Count cap (v1 accepted any uint8; see the v1-visible note). */
+export const MAX_SEGMENTS = 8;
+/** §7.4: signature member count cap (M ≤ 8 for Threshold Groups). */
+export const MAX_SIGNATURES = 8;
+
 /**
  * @typedef {Object} OperationInit
  * @property {Tuple} tuple
@@ -58,6 +69,12 @@ export class Operation {
     this.tuple = tuple;
     this.action = action;
     this.hlc = hlc;
+    if (signatures.length > MAX_SIGNATURES) {
+      throw new RangeError(`at most ${MAX_SIGNATURES} signatures are allowed (§7.4), got ${signatures.length}`);
+    }
+    if (tuple.objectHashes.length > MAX_SEGMENTS) {
+      throw new RangeError(`at most ${MAX_SEGMENTS} object segments are allowed (§7.4), got ${tuple.objectHashes.length}`);
+    }
     /** @type {Uint8Array[]} */
     this.signatures = Object.freeze([...signatures]);
   }
@@ -206,6 +223,9 @@ export class Operation {
    * @returns {Operation}
    */
   static fromPayload(data) {
+    if (data.length > MAX_PAYLOAD_SIZE) {
+      throw new Error(`payload exceeds the ${MAX_PAYLOAD_SIZE}-byte pre-parse limit (§7.4); dropped unread`);
+    }
     const decoded = MsgPack.decode(data);
     if (!Array.isArray(decoded) || decoded.length !== 8) {
       throw new Error("payload must be an 8-element MessagePack array");
@@ -216,6 +236,12 @@ export class Operation {
     }
     if (!Array.isArray(signatures) || signatures.length === 0) {
       throw new Error("signatures must be a non-empty array of 64-byte blobs");
+    }
+    if (signatures.length > MAX_SIGNATURES) {
+      throw new Error(`at most ${MAX_SIGNATURES} signatures are allowed (§7.4), got ${signatures.length}`);
+    }
+    if (!Array.isArray(objectHashes) || objectHashes.length > MAX_SEGMENTS) {
+      throw new Error(`at most ${MAX_SEGMENTS} object segments are allowed (§7.4), got ${Array.isArray(objectHashes) ? objectHashes.length : "non-array"}`);
     }
     return new Operation({
       tuple: new Tuple({

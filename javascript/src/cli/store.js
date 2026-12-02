@@ -36,7 +36,7 @@
  */
 
 import { MsgPack, Identity, toHex } from "@reticulum/core";
-import { Config, DEFAULT_DELETION_HORIZON_DAYS } from "../config.js";
+import { Config, DEFAULT_DELETION_HORIZON_DAYS, PQ_COMMITMENT_SIZE } from "../config.js";
 import { StateVector } from "../crdt.js";
 import { Clock } from "../hlc.js";
 import { RFED_TOPIC } from "../naming.js";
@@ -66,6 +66,8 @@ const LEDGER_RECORD = "ledger.msgpack";
 const IDENTITIES_RECORD = "identities.msgpack";
 const OUTBOX_RECORD = "outbox.msgpack";
 const SENT_RECORD = "sent.msgpack";
+const PQ_KEYS_RECORD = "pq_public_keys.msgpack"; // §13.12
+const IDENTITY_PQ_RECORD = "identity_pq"; // §13.13
 
 /**
  * @typedef {Object} StoreConfig
@@ -166,6 +168,77 @@ export class DacarStore {
     return (await this._adapter.get(NS, CONFIG_RECORD)) !== null;
   }
 
+  // -- PQ records (§13.12/§13.13, SPEC 1.8) -------------------------------
+
+  /**
+   * Load the §13.12 PQ public-key cache: a map keyed by the full 32-byte
+   * SHA-256 PQ commitment (hex) → raw public key bytes. Lazy: a missing
+   * record is an empty cache. Entries whose key hash does not match the
+   * SHA-256 of the stored value are dropped on load (defensive, §13.7-style);
+   * a corrupted or non-map record is treated as empty (the CLI must not
+   * crash).
+   * @returns {Promise<Map<string, Uint8Array>>}
+   */
+  async loadPqKeys() {
+    const bytes = await this._adapter.get(NS, PQ_KEYS_RECORD);
+    if (!bytes) return new Map();
+    let record;
+    try {
+      record = MsgPack.decode(bytes);
+    } catch {
+      return new Map();
+    }
+    if (!record || typeof record !== "object" || record.version !== 1) return new Map();
+    const keys = record.keys;
+    if (!keys || typeof keys !== "object") return new Map();
+    const out = new Map();
+    for (const [keyHex, value] of Object.entries(keys)) {
+      if (!/^[0-9a-f]{64}$/.test(keyHex) || !(value instanceof Uint8Array)) continue;
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", value));
+      if (toHex(digest) !== keyHex) continue; // hash mismatch → dropped on load (§13.12)
+      out.set(keyHex, value);
+    }
+    return out;
+  }
+
+  /**
+   * Persist the §13.12 PQ public-key cache (version-keyed, lazy).
+   * @param {Map<string, Uint8Array>} keys commitment hex → raw public key
+   * @returns {Promise<void>}
+   */
+  async savePqKeys(keys) {
+    const record = { version: 1, keys: Object.fromEntries([...keys].map(([k, v]) => [k, v])) };
+    await this._adapter.set(NS, PQ_KEYS_RECORD, MsgPack.encode(record));
+  }
+
+  /**
+   * Load the §13.13 node PQ signing seed (exactly 32 raw bytes). Returns
+   * `null` when absent (a store without this file is simply a v1 node) or
+   * when the record is not exactly 32 bytes (corruption — the seed is never
+   * derived from the RNS identity key, §13.13).
+   * @returns {Promise<Uint8Array | null>}
+   */
+  async loadIdentityPq() {
+    const seed = await this._adapter.get(NS, IDENTITY_PQ_RECORD);
+    if (!seed || seed.length !== 32) return null;
+    return seed;
+  }
+
+  /**
+   * Persist the §13.13 node PQ signing seed. The seed MUST come from a
+   * dedicated CSPRNG and MUST NEVER be derived from the RNS identity key or
+   * any classical key (§13.13); generation arrives with suite 0x02 — this
+   * record format is stable now.
+   * @param {Uint8Array} seed
+   * @returns {Promise<void>}
+   */
+  async saveIdentityPq(seed) {
+    if (!(seed instanceof Uint8Array) || seed.length !== 32) {
+      throw new Error("identity_pq seed must be exactly 32 bytes (§13.13)");
+    }
+    await this._adapter.set(NS, IDENTITY_PQ_RECORD, seed);
+  }
+
   /** @returns {Promise<StoreConfig>} */
   async loadConfig() {
     const bytes = await this._adapter.get(NS, CONFIG_RECORD);
@@ -188,13 +261,18 @@ export class DacarStore {
    */
   async loadConfigValidated() {
     const raw = await this.loadConfig();
-    return new Config({
+    const config = new Config({
       rootTrustAnchors: raw.anchors,
       primarySalt: raw.primarySalt,
       legacySalts: raw.legacySalts,
       authoritativeIdentity: raw.authoritative ?? undefined,
       deletionHorizonDays: raw.horizonDays,
+      anchorPqCommitments: raw.anchorPqCommitments ?? new Map(),
+      anchorSoftTransition: new Set((raw.anchorSoftTransition ?? []).map(toHex)),
     });
+    // §4.1.1: reject commitments on Threshold-Group anchors (fail-closed).
+    await config.validateAnchorPqCommitments();
+    return config;
   }
 
   // -- identity ------------------------------------------------------------
@@ -720,6 +798,31 @@ function _decodeConfigIni(bytes) {
   const authoritative = trust.has("authoritative")
     ? _expectHex("authoritative", trust.get("authoritative"), HASH_SIZE)
     : null;
+  // §4.1.1: out-of-band anchor PQ commitments and soft transitions.
+  // Fail-closed per §13.2: malformed values throw at load, never skip.
+  const anchorPqCommitments = new Map();
+  if (trust.has("anchor_pq_commitments")) {
+    for (const pair of trust.get("anchor_pq_commitments").split(",")) {
+      const trimmed = pair.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq < 0) {
+        throw new Error(
+          `anchor_pq_commitments entry must be '<anchor_hex>=<commitment_hex>', got ${trimmed} (§4.1.1)`,
+        );
+      }
+      const anchorHex = _expectHex("anchor_pq_commitments.anchor", trimmed.slice(0, eq).trim(), HASH_SIZE);
+      const commitment = _expectHex("anchor_pq_commitments.commitment", trimmed.slice(eq + 1).trim(), PQ_COMMITMENT_SIZE);
+      anchorPqCommitments.set(toHex(anchorHex), commitment);
+    }
+  }
+  const anchorSoftTransition = [];
+  if (trust.has("anchor_soft_transition")) {
+    for (const item of trust.get("anchor_soft_transition").split(",")) {
+      const trimmed = item.trim();
+      if (trimmed) anchorSoftTransition.push(_expectHex("anchor_soft_transition", trimmed, HASH_SIZE));
+    }
+  }
   const policy = sections.get("policy") ?? new Map();
   const horizonDays = parseInt(policy.get("deletion_horizon_days") ?? String(DEFAULT_DELETION_HORIZON_DAYS), 10);
   const rfed = sections.get("rfed") ?? new Map();
@@ -729,7 +832,7 @@ function _decodeConfigIni(bytes) {
   const lxmfProprietor = lxmf.has("proprietor")
     ? _expectHex("proprietor", lxmf.get("proprietor"), HASH_SIZE)
     : null;
-  return { primarySalt, legacySalts, anchors, authoritative, horizonDays, rfedTopic, rfedNode, lxmfProprietor };
+  return { primarySalt, legacySalts, anchors, authoritative, horizonDays, rfedTopic, rfedNode, lxmfProprietor, anchorPqCommitments, anchorSoftTransition };
 }
 
 /**

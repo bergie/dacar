@@ -56,6 +56,8 @@ const FILE_MODES = {
   "identities.msgpack": 0o600,
   "outbox.msgpack": 0o600,
   "sent.msgpack": 0o600,
+  "pq_public_keys.msgpack": 0o600, // §13.12
+  identity_pq: 0o600, // §13.13
 };
 
 export class DacarFileAdapter {

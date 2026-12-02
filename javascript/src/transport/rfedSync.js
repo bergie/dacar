@@ -53,6 +53,7 @@ import {
   unwrapRawChannelMessage,
 } from "@reticulum/rfed";
 import { RFED_TOPIC } from "../naming.js";
+import { BudgetExhausted } from "../delta.js";
 
 /**
  * The minimal `RFedClient` surface this adapter relies on. The real client from
@@ -198,7 +199,13 @@ export class RfedDeltaSync {
 
       // RFedClient.invoke does not await the callback; run applyPayload without
       // leaving an unhandled rejection (it swallows malformed payloads itself).
-      Promise.resolve(receiver.applyPayload(decoded.payload)).catch(() => {});
+      // §7.4: a budget-exhausted rejection is a DEFER, not a drop — the rfed
+      // node retains the message in its deferred queue for the next pull.
+      Promise.resolve(receiver.applyPayload(decoded.payload)).catch((error) => {
+        if (error instanceof BudgetExhausted) {
+          console.warn(`dacar: ${error.message} — fanout delta deferred (recover via pull, §7.4)`);
+        }
+      });
     });
   }
 
@@ -275,7 +282,14 @@ export class RfedDeltaSync {
           if (await receiver.applyPayload(decoded.payload)) {
             applied++;
           }
-        } catch {
+        } catch (error) {
+          if (error instanceof BudgetExhausted) {
+            // §7.4 node-level budget exhausted: DEFER — stop the drain and
+            // leave the remaining pages pending on the rfed node for the
+            // next sync (never silently drop, §7.4).
+            console.warn(`dacar: ${error.message} — deferring remaining queued Deltas to the next sync`);
+            return applied;
+          }
           // a foreign/undecryptable blob is dropped, never fatal
         }
       }

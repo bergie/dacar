@@ -42,6 +42,7 @@
 import { LXMessage as LXMFMessage, LXMFConstants } from "@reticulum/lxmf";
 import { MsgPack } from "@reticulum/core";
 import { LXMF_BATCH_TITLE, LXMF_DELIVERY_TITLE } from "../naming.js";
+import { BudgetExhausted } from "../delta.js";
 
 /**
  * Best-effort title of an LXMF message as text.
@@ -296,10 +297,30 @@ export class LxmfDeltaDelivery {
       // Apply EVERY element (no short-circuit: a batch is not satisfied by
       // its first good delta) and report whether any applied.
       const results = [];
-      for (const p of payloads) results.push(await this._receiver.applyPayload(p));
+      for (const p of payloads) {
+        try {
+          results.push(await this._receiver.applyPayload(p));
+        } catch (error) {
+          if (error instanceof BudgetExhausted) {
+            // §7.4 node-level budget: defer, never drop — the issuer's
+            // §13.9 sent-box replay or a later re-publish recovers it.
+            console.warn(`dacar: ${error.message} — delta deferred, not dropped (§7.4)`);
+            return false;
+          }
+          throw error;
+        }
+      }
       return results.some((ok) => ok);
     }
-    return this._receiver.applyPayload(messageContent(message));
+    try {
+      return await this._receiver.applyPayload(messageContent(message));
+    } catch (error) {
+      if (error instanceof BudgetExhausted) {
+        console.warn(`dacar: ${error.message} — delta deferred, not dropped (§7.4)`);
+        return false;
+      }
+      throw error;
+    }
   }
 
   // -- §11.3 Paper Messages (air-gapped / optical) ----------------------

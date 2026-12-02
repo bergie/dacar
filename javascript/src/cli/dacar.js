@@ -56,7 +56,7 @@ import { RFedClient } from "@reticulum/rfed";
 import { bootRns } from "./rns_boot.js";
 
 import { Action, Operation, Tuple, Engine } from "../index.js";
-import { DeltaReceiver } from "../delta.js";
+import { DeltaReceiver, VerificationBudget } from "../delta.js";
 import { unpackHlc, physicalNowMs } from "../hlc.js";
 import { RnsIdentityResolver } from "../transport/rnsIdentity.js";
 import { RFED_TOPIC, APP_NAME } from "../naming.js";
@@ -908,7 +908,7 @@ async function cmdSync(args) {
 
   const state = await store.loadState(config);
   const resolver = new RnsIdentityResolver(rns, keyring);
-  const rx = new DeltaReceiver(state, resolver);
+  const rx = new DeltaReceiver(state, resolver, { budget: new VerificationBudget() });
 
   let applied = 0;
   let topic = null;
@@ -1288,7 +1288,7 @@ async function cmdPaperImport(args) {
   keyring.registerSingle(identity.identityHash, await identity.getPublicKey());
   const state = await store.loadState(config);
   const resolver = new RnsIdentityResolver(rns, keyring);
-  const rx = new DeltaReceiver(state, resolver);
+  const rx = new DeltaReceiver(state, resolver, { budget: new VerificationBudget() });
 
   // Record the exact bytes that applied so the manifest check can tell
   // applied from missing (verify-on-ingest is untouched — this only observes).

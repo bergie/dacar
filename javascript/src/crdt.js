@@ -108,7 +108,28 @@ export class StateVector {
    * @param {number | null} [options.maxFutureMs]
    * @returns {Promise<boolean>}
    */
+  /**
+   * Cheap intake predicates (§7.4 cheap-checks-first): §12 future-skew and
+   * §9 intake horizon, run BEFORE any signature work. Pure predicate — no
+   * mutation, no cryptography. `apply()` re-checks these idempotently.
+   * @param {import("./operation.js").Operation} operation
+   * @param {Object} [options]
+   * @param {number} [options.nowMs]
+   * @param {number | null} [options.maxFutureMs]
+   * @returns {boolean}
+   */
+  intakeAllowed(operation, { nowMs, maxFutureMs = DEFAULT_MAX_FUTURE_MS } = {}) {
+    const { physicalMs } = unpackHlc(operation.hlc);
+    const now = nowMs ?? physicalNowMs();
+    if (maxFutureMs !== null && physicalMs > now + maxFutureMs) return false; // §12
+    if (physicalMs < now - this.deletionHorizonMs) return false; // §9 intake rejection
+    return true;
+  }
+
   async ingest(operation, keyResolver, options = {}) {
+    // §7.4 cheap-checks-first: forged, stale, or replayed traffic never
+    // reaches the expensive crypto.
+    if (!this.intakeAllowed(operation, options)) return false;
     if (!(await verifyOperation(operation, keyResolver))) return false;
     return this.apply(operation, options);
   }
