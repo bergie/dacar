@@ -234,10 +234,15 @@ describe("SPEC 1.8 groundwork (F1, §13.2)", () => {
   describe("anchor PQ commitments (§4.1.1)", () => {
     const ANCHOR = Uint8Array.from({ length: HASH_SIZE }, (_, i) => i);
     const COMMITMENT = new Uint8Array(PQ_COMMITMENT_SIZE).fill(7);
+    // Hermetic: a non-default salt keeps these tests from consuming the
+    // module-level null-salt once-flag — Bun runs all files in one process,
+    // and config.test.js depends on that flag being unspent.
+    const RANDOM_SALT = Uint8Array.from({ length: 32 }, (_, i) => (i + 1) * 7 % 256);
 
     it("round-trips a full 32-byte commitment", () => {
       const cfg = new Config({
         rootTrustAnchors: [ANCHOR],
+        primarySalt: RANDOM_SALT,
         anchorPqCommitments: new Map([[toHex(ANCHOR), COMMITMENT]]),
       });
       assert.deepEqual(COMMITMENT, cfg.pqCommitmentFor(ANCHOR));
@@ -246,21 +251,21 @@ describe("SPEC 1.8 groundwork (F1, §13.2)", () => {
 
     it("requires the full 32-byte SHA-256 (not truncated)", () => {
       assert.throws(
-        () => new Config({ rootTrustAnchors: [ANCHOR], anchorPqCommitments: new Map([[toHex(ANCHOR), COMMITMENT.slice(0, 16)]]) }),
+        () => new Config({ rootTrustAnchors: [ANCHOR], primarySalt: RANDOM_SALT, anchorPqCommitments: new Map([[toHex(ANCHOR), COMMITMENT.slice(0, 16)]]) }),
         /§4\.1\.1/,
       );
     });
 
     it("requires a configured anchor", () => {
       assert.throws(
-        () => new Config({ rootTrustAnchors: [ANCHOR], anchorPqCommitments: new Map([[toHex(Uint8Array.from({ length: 16 }, (_, i) => i + 1)), COMMITMENT]]) }),
+        () => new Config({ rootTrustAnchors: [ANCHOR], primarySalt: RANDOM_SALT, anchorPqCommitments: new Map([[toHex(Uint8Array.from({ length: 16 }, (_, i) => i + 1)), COMMITMENT]]) }),
         /unknown anchor/,
       );
     });
 
     it("rejects malformed hex fail-closed (§13.2)", () => {
       assert.throws(
-        () => new Config({ rootTrustAnchors: [ANCHOR], anchorPqCommitments: new Map([["z".repeat(32), COMMITMENT]]) }),
+        () => new Config({ rootTrustAnchors: [ANCHOR], primarySalt: RANDOM_SALT, anchorPqCommitments: new Map([["z".repeat(32), COMMITMENT]]) }),
         /§4\.1\.1/,
       );
     });
