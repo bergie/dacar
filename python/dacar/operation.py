@@ -51,6 +51,17 @@ SIGNATURE_SIZE = 64
 #: HLC timestamps travel as 64-bit big-endian unsigned integers.
 HLC_BYTES = 8
 
+# -- §5.4/§7.4 suite groundwork (SPEC 1.8) -----------------------------------
+#: Suite identifier of the v1 Ed25519 suite; future suites ≥ 0x02 travel in
+#: the §5.5 versioned envelope and register their own pre-image layouts.
+SUITE_V1 = 0x01
+#: §7.4: transport-payload candidates longer than this MUST be dropped unread.
+MAX_PAYLOAD_SIZE = 64 * 1024
+#: §7.4: Segment Count cap (v1 accepted any uint8; see the v1-visible note).
+MAX_SEGMENTS = 8
+#: §7.4: signature member count cap (M ≤ 8 for Threshold Groups).
+MAX_SIGNATURES = 8
+
 
 class Action(IntEnum):
     """The effect of an Operation on the CRDT."""
@@ -93,6 +104,14 @@ class Operation:
                     f"each signature must be {SIGNATURE_SIZE} bytes, got {sig!r}"
                 )
             sigs.append(bytes(sig))
+        if len(sigs) > MAX_SIGNATURES:
+            raise ValueError(
+                f"at most {MAX_SIGNATURES} signatures are allowed (§7.4), got {len(sigs)}"
+            )
+        if len(self.tuple.object_hashes) > MAX_SEGMENTS:
+            raise ValueError(
+                f"at most {MAX_SEGMENTS} object segments are allowed (§7.4), got {len(self.tuple.object_hashes)}"
+            )
         object.__setattr__(self, "signatures", tuple(sigs))
 
     # -- accessors delegating to the embedded Tuple --------------------------
@@ -221,7 +240,17 @@ class Operation:
 
     @classmethod
     def from_payload(cls, data: bytes) -> "Operation":
-        """Deserialize an 8-element MessagePack transport array (§5.3)."""
+        """Deserialize an 8-element MessagePack transport array (§5.3).
+
+        §7.4 pre-parse limits apply before any decoding: oversized payloads are
+        dropped unread, and segment/signature counts are capped.
+        """
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise ValueError("payload must be bytes")
+        if len(data) > MAX_PAYLOAD_SIZE:
+            raise ValueError(
+                f"payload exceeds the {MAX_PAYLOAD_SIZE}-byte pre-parse limit (§7.4); dropped unread"
+            )
         fields = serialization.unpackb(data)
         if not isinstance(fields, (list, tuple)) or len(fields) != 8:
             raise ValueError("payload must be an 8-element MessagePack array")
@@ -239,6 +268,10 @@ class Operation:
             raise ValueError("hlc must be a uint64 integer")
         if not isinstance(object_hashes, (list, tuple)):
             raise ValueError("object_hashes must be an array of 16-byte blobs")
+        if len(object_hashes) > MAX_SEGMENTS:
+            raise ValueError(
+                f"at most {MAX_SEGMENTS} object segments are allowed (§7.4), got {len(object_hashes)}"
+            )
         for i, h in enumerate(object_hashes):
             if not isinstance(h, (bytes, bytearray)) or len(h) != 16:
                 raise ValueError(
@@ -247,6 +280,10 @@ class Operation:
                 )
         if not isinstance(signatures, (list, tuple)) or not signatures:
             raise ValueError("signatures must be a non-empty array of 64-byte blobs")
+        if len(signatures) > MAX_SIGNATURES:
+            raise ValueError(
+                f"at most {MAX_SIGNATURES} signatures are allowed (§7.4), got {len(signatures)}"
+            )
         for i, sig in enumerate(signatures):
             if not isinstance(sig, (bytes, bytearray)) or len(sig) != SIGNATURE_SIZE:
                 raise ValueError(

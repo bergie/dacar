@@ -93,6 +93,27 @@ class StateVector:
         return self.deletion_horizon_days * _MS_PER_DAY
 
     # -- single-delta application (§6.1) -------------------------------------
+    def intake_allowed(
+        self,
+        operation: Operation,
+        *,
+        now_ms: Optional[int] = None,
+        max_future_ms: Optional[int] = DEFAULT_MAX_FUTURE_MS,
+    ) -> bool:
+        """Cheap intake predicates (§7.4 cheap-checks-first): §12 future-skew
+        and §9 intake horizon, run BEFORE any signature work.
+
+        Pure predicate — no mutation, no cryptography. :meth:`apply` re-checks
+        these idempotently so trusted-local callers keep their guarantees.
+        """
+        physical, _ = unpack(operation.hlc)
+        now = now_ms if now_ms is not None else physical_now_ms()
+        if max_future_ms is not None and physical > now + max_future_ms:
+            return False  # §12 timestamp manipulation mitigation
+        if physical < now - self.deletion_horizon_ms:
+            return False  # §9 intake rejection
+        return True
+
     def ingest(
         self,
         operation: Operation,
@@ -110,9 +131,15 @@ class StateVector:
         to mutate state. Any authentication failure -- unknown Issuer, bad
         signature, wrong threshold -- drops the Operation (returns ``False``).
 
+        §7.4 cheap-checks-first: the §12/§9 intake predicates run *before*
+        signature verification, so forged, stale, or replayed traffic never
+        reaches the expensive crypto.
+
         Returns ``True`` iff authenticated *and* applied. This is distinct from
         :meth:`apply`, which trusts its caller and performs no cryptography.
         """
+        if not self.intake_allowed(operation, now_ms=now_ms, max_future_ms=max_future_ms):
+            return False
         if not verify_operation(operation, key_resolver):
             return False
         return self.apply(operation, now_ms=now_ms, max_future_ms=max_future_ms)

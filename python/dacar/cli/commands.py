@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple as _Tuple
 
 from dacar import Action, Engine, Operation, Tuple
-from dacar.delta import DeltaReceiver
+from dacar.delta import DeltaReceiver, VerificationBudget
 from dacar.hlc import unpack, physical_now_ms
 from dacar.naming import RFED_TOPIC
 from dacar.namespace import DEFAULT_SALT, covers
@@ -172,6 +172,17 @@ def cmd_config_show(args) -> int:
         _err(f"  anchor    : {render_identity(a, aliases, full=full)}")
     if raw["authoritative"] is not None:
         _err(f"  authoritative : {render_identity(raw['authoritative'], aliases, full=full)}")
+    # §4.1.1: out-of-band PQ commitments — visible pin status, never inert-silent.
+    for anchor, commitment in raw.get("anchor_pq_commitments", {}).items():
+        soft = bytes(anchor) in set(raw.get("anchor_soft_transition", ()))
+        _err(f"  pq commitment: {_short(commitment, full=full)} "
+             f"({render_identity(anchor, aliases, full=full)}, full SHA-256)")
+        if soft:
+            _err("  WARNING: soft transition active — v1-only Deltas accepted during migration (§4.1.1);")
+            _err("           clear the flag after re-issuing active grants under the pinned suite")
+        else:
+            _err("  WARNING: pin configured but not enforced (§4.1.1) — the pinned suite (0x02) is not")
+            _err("           implemented on this node; do not treat this pin as protection yet")
     _err("[policy]")
     _err(f"  deletion_horizon_days : {raw['horizon_days']}")
     _err("[rfed]")
@@ -802,7 +813,7 @@ def cmd_paper_import(args) -> int:
     keyring.register_single(identity.hash, identity.sig_pub_bytes)
     state = store.load_state(config)
     resolver = RnsIdentityResolver(fallback=keyring)
-    rx = DeltaReceiver(state, resolver)
+    rx = DeltaReceiver(state, resolver, budget=VerificationBudget())
 
     # Record the exact bytes that applied so the manifest check can tell
     # applied from missing (verify-on-ingest is untouched — this only observes).
@@ -1710,7 +1721,7 @@ def cmd_sync(args) -> int:
         _err("  (no rfed node configured — rfed leg skipped, LXMF only)")
 
     resolver = RnsIdentityResolver(fallback=keyring)
-    rx = DeltaReceiver(state, resolver)
+    rx = DeltaReceiver(state, resolver, budget=VerificationBudget())
 
     applied = 0
     if node_hash is not None:

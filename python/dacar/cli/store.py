@@ -56,6 +56,8 @@ LEDGER_NAME = "ledger.msgpack"
 IDENTITIES_NAME = "identities.msgpack"
 OUTBOX_NAME = "outbox.msgpack"
 SENT_NAME = "sent.msgpack"
+PQ_KEYS_NAME = "pq_public_keys.msgpack"
+IDENTITY_PQ_NAME = "identity_pq"
 
 
 def _generate_salt() -> bytes:
@@ -498,6 +500,26 @@ class Store:
         """Load the raw config fields as a dict (no Config validation)."""
         parser = self._read_ini()
         primary = _require_hex(parser, "salt", "primary", SALT_SIZE, default=DEFAULT_SALT.hex())
+        # §4.1.1 out-of-band anchor PQ commitments and soft transitions.
+        # Fail-closed per §13.2: malformed values raise at load, never skip.
+        anchor_pq_commitments: Dict[bytes, bytes] = {}
+        if parser.has_option("trust", "anchor_pq_commitments"):
+            for pair in parser.get("trust", "anchor_pq_commitments").split(","):
+                pair = pair.strip()
+                if not pair:
+                    continue
+                if "=" not in pair:
+                    raise ValueError(
+                        f"anchor_pq_commitments entry must be '<anchor_hex>=<commitment_hex>', got {pair!r} (§4.1.1)"
+                    )
+                anchor_hex, commitment_hex = (p.strip() for p in pair.split("=", 1))
+                anchor_pq_commitments[_hex(anchor_hex, 16)] = _hex(commitment_hex, 32)
+        anchor_soft_transition = []
+        if parser.has_option("trust", "anchor_soft_transition"):
+            for item in parser.get("trust", "anchor_soft_transition").split(","):
+                item = item.strip()
+                if item:
+                    anchor_soft_transition.append(_hex(item, 16))
         legacy: List[bytes] = []
         for i in range(MAX_LEGACY_SALTS):
             if parser.has_option("salt", f"legacy{i}"):
@@ -533,6 +555,8 @@ class Store:
             "rfed_topic": rfed_topic,
             "rfed_node": rfed_node,
             "lxmf_proprietor": lxmf_proprietor,
+            "anchor_pq_commitments": anchor_pq_commitments,
+            "anchor_soft_transition": tuple(anchor_soft_transition),
         }
 
     def load_config(self) -> Config:
@@ -554,6 +578,8 @@ class Store:
                 legacy_salts=raw["legacy_salts"],
                 authoritative_identity=raw["authoritative"],
                 deletion_horizon_days=raw["horizon_days"],
+                anchor_pq_commitments=raw["anchor_pq_commitments"],
+                anchor_soft_transition=raw["anchor_soft_transition"],
             )
 
     def save_config(
@@ -835,6 +861,89 @@ class Store:
         data = serialization.packb([bytes(p) for p in payloads])
         self.sent_path.write_bytes(data)
         os.chmod(self.sent_path, SECRET_MODE)
+
+    # -- PQ records (§13.12/§13.13, SPEC 1.8) -------------------------------
+    @property
+    def pq_keys_path(self) -> Path:
+        return self.path / PQ_KEYS_NAME
+
+    @property
+    def identity_pq_path(self) -> Path:
+        return self.path / IDENTITY_PQ_NAME
+
+    def load_pq_keys(self) -> Dict[bytes, bytes]:
+        """Load the §13.12 PQ public-key cache.
+
+        Returns a mapping of PQ commitment (32-byte SHA-256) → raw public
+        key. Lazy: a missing file is an empty cache. Entries whose key hash
+        does not match the SHA-256 of the stored value are dropped on load
+        (defensive, mirroring §13.7); a corrupted or non-map record is
+        treated as empty (the CLI must not crash).
+        """
+        if not self.pq_keys_path.exists():
+            return {}
+        try:
+            record = serialization.unpackb(self.pq_keys_path.read_bytes())
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(record, dict) or record.get("version") != 1:
+            return {}
+        keys = record.get("keys")
+        if not isinstance(keys, dict):
+            return {}
+        import hashlib
+
+        out: Dict[bytes, bytes] = {}
+        for key_hex, value in keys.items():
+            if not isinstance(key_hex, str) or not isinstance(value, (bytes, bytearray)):
+                continue
+            try:
+                commitment = bytes.fromhex(key_hex)
+            except ValueError:
+                continue
+            if len(commitment) != 32:
+                continue
+            if hashlib.sha256(bytes(value)).digest() != commitment:
+                continue  # hash mismatch → dropped on load (§13.12)
+            out[commitment] = bytes(value)
+        return out
+
+    def save_pq_keys(self, keys: Dict[bytes, bytes]) -> None:
+        """Persist the §13.12 PQ public-key cache (version-keyed, lazy)."""
+        import hashlib
+
+        record = {
+            "version": 1,
+            "keys": {bytes(k).hex(): bytes(v) for k, v in keys.items()},
+        }
+        self.pq_keys_path.write_bytes(serialization.packb(record))
+        os.chmod(self.pq_keys_path, SECRET_MODE)
+
+    def load_identity_pq(self) -> Optional[bytes]:
+        """Load the §13.13 node PQ signing seed (exactly 32 raw bytes).
+
+        Returns ``None`` when absent (a store without this file is simply a
+        v1 node) or when the file is not exactly 32 bytes (corruption —
+        never derived from the RNS identity key, §13.13).
+        """
+        if not self.identity_pq_path.exists():
+            return None
+        seed = self.identity_pq_path.read_bytes()
+        if len(seed) != 32:
+            return None
+        return seed
+
+    def save_identity_pq(self, seed: bytes) -> None:
+        """Persist the §13.13 node PQ signing seed (mode ``0600``).
+
+        The seed MUST come from a dedicated CSPRNG and MUST NEVER be derived
+        from the RNS identity key or any classical key (§13.13). Generation
+        itself arrives with suite 0x02; this record format is stable now.
+        """
+        if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+            raise ValueError("identity_pq seed must be exactly 32 bytes (§13.13)")
+        self.identity_pq_path.write_bytes(bytes(seed))
+        os.chmod(self.identity_pq_path, SECRET_MODE)
 
 
 class StoreError(Exception):

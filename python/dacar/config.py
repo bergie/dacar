@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, List, Optional, Tuple as _Tuple
+from typing import Dict, FrozenSet, List, Optional, Set, Tuple as _Tuple
 
 from dacar.namespace import (
     DEFAULT_SALT,
@@ -23,6 +23,22 @@ from dacar.threshold import ThresholdGroup
 
 #: Default deletion horizon H (days), see §9.
 DEFAULT_DELETION_HORIZON_DAYS = 180
+
+#: §4.1.1: PQ commitments are the full SHA-256 (32 bytes), not the truncated
+#: 16-byte identity-hash convention — PQ keys are large and only ever
+#: referenced by this hash.
+PQ_COMMITMENT_SIZE = 32
+
+
+class UnenforcedPinWarning(UserWarning):
+    """§4.1.1: a PQ commitment is configured but its pin is not enforced.
+
+    Raised when a node holds an out-of-band PQ commitment for an anchor whose
+    pinned suite the node cannot verify (suite-capable nodes enforce the pin
+    immediately; v1-only nodes cannot). Also raised (differently worded) when
+    a soft transition is active: v1-only Deltas from that anchor are accepted
+    during the migration window. Never mistake an inert pin for protection.
+    """
 
 
 class NullPrivacySaltWarning(UserWarning):
@@ -58,6 +74,12 @@ class Config:
     authoritative_identity: Optional[bytes] = None
     #: Deletion horizon H in days for tombstone pruning (§9).
     deletion_horizon_days: int = DEFAULT_DELETION_HORIZON_DAYS
+    #: Out-of-band PQ commitments for single-identity Root Trust Anchors
+    #: (§4.1.1): anchor hash (16 B) → full SHA-256 commitment (32 B).
+    anchor_pq_commitments: Dict[bytes, bytes] = field(default_factory=dict)
+    #: Per-anchor soft-transition flags (§4.1.1): suspend the pin's v1
+    #: rejection for that anchor during a planned migration.
+    anchor_soft_transition: FrozenSet[bytes] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.root_trust_anchors:
@@ -98,6 +120,58 @@ class Config:
         if self.deletion_horizon_days < 1:
             raise ValueError("deletion_horizon_days must be >= 1")
 
+        # §4.1.1: PQ commitments — the full 32-byte SHA-256, single-identity
+        # anchors only; groups are rejected fail-closed at configuration load.
+        commitments: Dict[bytes, bytes] = {}
+        for anchor, commitment in dict(self.anchor_pq_commitments).items():
+            if not isinstance(anchor, (bytes, bytearray)) or len(anchor) != HASH_SIZE:
+                raise ValueError(f"anchor_pq_commitments keys must be {HASH_SIZE} bytes (§4.1.1)")
+            anchor_b = bytes(anchor)
+            if not isinstance(commitment, (bytes, bytearray)) or len(commitment) != PQ_COMMITMENT_SIZE:
+                raise ValueError(
+                    f"PQ commitment for anchor {anchor_b.hex()} must be {PQ_COMMITMENT_SIZE} bytes (§4.1.1)"
+                )
+            if anchor_b not in anchors:
+                raise ValueError(f"PQ commitment configured for unknown anchor {anchor_b.hex()}")
+            group = self.group_for(anchor_b)
+            if group is not None:
+                raise ValueError(
+                    f"PQ commitment configured for Threshold-Group anchor {anchor_b.hex()} — "
+                    "commitments apply only to single-identity anchors until Group ID v2 (§4.1.1)"
+                )
+            commitments[anchor_b] = bytes(commitment)
+        object.__setattr__(self, "anchor_pq_commitments", commitments)
+
+        soft: Set = set()
+        for anchor in self.anchor_soft_transition:
+            if not isinstance(anchor, (bytes, bytearray)) or len(anchor) != HASH_SIZE:
+                raise ValueError(f"anchor_soft_transition entries must be {HASH_SIZE} bytes (§4.1.1)")
+            anchor_b = bytes(anchor)
+            if anchor_b not in anchors:
+                raise ValueError(f"anchor_soft_transition configured for unknown anchor {anchor_b.hex()}")
+            soft.add(anchor_b)
+        object.__setattr__(self, "anchor_soft_transition", frozenset(soft))
+
+        # §4.1.1: surface unenforced pins so an inert pin is never mistaken for
+        # protection. Suite-0x02 verification is not implemented in this
+        # version, so every configured commitment is currently unenforced;
+        # soft-transitioned anchors are deliberately suspended instead.
+        for anchor_b in commitments:
+            if anchor_b in soft:
+                warnings.warn(
+                    f"anchor {anchor_b.hex()} has a PQ commitment with soft transition active: "
+                    "v1-only Deltas are accepted during migration (§4.1.1); clear the flag after re-issuing",
+                    UnenforcedPinWarning,
+                    stacklevel=3,
+                )
+            else:
+                warnings.warn(
+                    f"anchor {anchor_b.hex()} has a PQ commitment but the pinned suite (0x02) is not "
+                    "implemented on this node: pin configured but not enforced (§4.1.1)",
+                    UnenforcedPinWarning,
+                    stacklevel=3,
+                )
+
         # §3.3 fail-open guard: only warn once the Config is fully valid, so a
         # misconfiguration that already raises is not also noisily warned about.
         # stacklevel=3 reaches the user's `Config(...)` call site (the
@@ -129,6 +203,14 @@ class Config:
     def is_root_anchor(self, identity_hash: bytes) -> bool:
         """Return True if ``identity_hash`` is a configured Root Trust Anchor."""
         return bytes(identity_hash) in self.root_trust_anchors
+
+    def pq_commitment_for(self, identity_hash: bytes) -> Optional[bytes]:
+        """The out-of-band PQ commitment for a single-identity anchor (§4.1.1)."""
+        return self.anchor_pq_commitments.get(bytes(identity_hash))
+
+    def is_soft_transition(self, identity_hash: bytes) -> bool:
+        """True if the anchor's pin is suspended by a soft transition (§4.1.1)."""
+        return bytes(identity_hash) in self.anchor_soft_transition
 
     def group_for(self, group_id: bytes) -> Optional[ThresholdGroup]:
         """Return the Threshold Group with the given Group ID, or None (§4.1)."""

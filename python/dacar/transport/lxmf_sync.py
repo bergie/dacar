@@ -38,7 +38,7 @@ from typing import List
 import LXMF
 
 from dacar import serialization
-from dacar.delta import DeltaReceiver
+from dacar.delta import BudgetExhausted, DeltaReceiver
 from dacar.naming import LXMF_BATCH_TITLE, LXMF_DELIVERY_TITLE
 
 __all__ = [
@@ -261,9 +261,22 @@ class LxmfDeltaDelivery:
                 return False  # malformed batch: dropped whole, never crashes
             # Apply EVERY element (no any() short-circuit: a batch is not
             # satisfied by its first good delta) and report whether any applied.
-            results = [self._receiver.apply_payload(p) for p in payloads]
+            results = []
+            for payload in payloads:
+                try:
+                    results.append(self._receiver.apply_payload(payload))
+                except BudgetExhausted as exc:
+                    # §7.4 node-level budget: defer, never drop. The message
+                    # is deferred for this pass; the issuer's §13.9 sent-box
+                    # replay or a later re-publish recovers it.
+                    print(f"dacar: {exc} — delta deferred, not dropped", file=sys.stderr)
+                    return False
             return any(results)
-        return self._receiver.apply_payload(lxmf_message_content(message))
+        try:
+            return self._receiver.apply_payload(lxmf_message_content(message))
+        except BudgetExhausted as exc:
+            print(f"dacar: {exc} — delta deferred, not dropped (§7.4)", file=sys.stderr)
+            return False
 
     # -- §11.3 Paper Messages (air-gapped / optical) ----------------------
 
