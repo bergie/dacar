@@ -25,6 +25,9 @@
 
 namespace Dacar {
 
+	// §7.4: a batch (§11.2) carries at most this many Deltas.
+	constexpr size_t MAX_BATCH_SIZE = 32;
+
 	class DeltaReceiver {
 
 	public:

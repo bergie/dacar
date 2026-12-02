@@ -16,6 +16,9 @@ bool DeltaReceiver::apply_payload(const RNS::Bytes& payload, int64_t now_ms, int
 	if (!payload) {
 		return false; // empty -> drop silently
 	}
+	if (payload.size() > MAX_PAYLOAD_SIZE) {
+		return false; // §7.4: dropped unread
+	}
 	Operation operation;
 	try {
 		operation = Operation::from_payload(payload);
@@ -29,11 +32,17 @@ bool DeltaReceiver::apply_payload(const RNS::Bytes& payload, int64_t now_ms, int
 }
 
 size_t DeltaReceiver::apply_payloads(const RNS::Bytes& payload, int64_t now_ms, int64_t max_future_ms) {
+	if (payload && payload.size() > MAX_PAYLOAD_SIZE) {
+		return 0; // §7.4: dropped unread
+	}
 	MsgPack::Unpacker u;
 	if (!payload || !u.feed(payload.data(), payload.size()) || !u.isArray()) {
 		return 0; // malformed outer payload -> drop silently
 	}
 	size_t count = u.unpackArraySize();
+	if (count > MAX_BATCH_SIZE) {
+		return 0; // §7.4: batch-length violation dropped before any hashing
+	}
 	size_t applied = 0;
 	for (size_t i = 0; i < count; i++) {
 		MsgPack::bin_t<uint8_t> b;

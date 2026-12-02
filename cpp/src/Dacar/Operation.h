@@ -29,6 +29,18 @@ namespace Dacar {
 	// HLC timestamps travel as 64-bit big-endian unsigned integers.
 	constexpr size_t HLC_BYTES = 8;
 
+	// -- §5.4/§7.4 suite groundwork (SPEC 1.8) --------------------------------
+
+	// Suite identifier of the v1 Ed25519 suite; suites >= 0x02 travel in the
+	// §5.5 versioned envelope and register their own pre-image layouts.
+	constexpr uint8_t SUITE_V1 = 0x01;
+	// §7.4: transport-payload candidates longer than this MUST be dropped unread.
+	constexpr size_t MAX_PAYLOAD_SIZE = 64 * 1024;
+	// §7.4: Segment Count cap (v1 accepted any uint8; see the v1-visible note).
+	constexpr size_t MAX_OBJECT_SEGMENTS = 8;
+	// §7.4: signature member count cap (M <= 8 for Threshold Groups).
+	constexpr size_t MAX_SIGNATURES = 8;
+
 	enum class Action : uint8_t {
 		REVOKE = 0x00, // Remove the Tuple from the Add set.
 		GRANT  = 0x01, // Add the Tuple to the Add set.

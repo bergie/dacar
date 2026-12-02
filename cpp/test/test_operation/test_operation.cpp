@@ -137,6 +137,61 @@ void testMalformedPayloadsRejected() {
 	);
 }
 
+// §7.4: hand-built §5.3-shaped envelopes with N segment hashes / N signatures.
+// [bin16 issuer, bin16 grantee, fixint action, uint64 hlc, bin16 relation,
+//  fixarray segments (bin16 each), fixbool, fixarray signatures (bin8 64 each)].
+static RNS::Bytes envelopeWith(size_t segments, size_t sigs) {
+	static const uint8_t zeros16[16] = {0};
+	static const uint8_t zeros64[64] = {0};
+	RNS::Bytes out;
+	auto push_bin16 = [&](size_t n) {
+		const uint8_t header[3] = {0xC5, (uint8_t)((n >> 8) & 0xFF), (uint8_t)(n & 0xFF)};
+		out.append(header, 3);
+		out.append(zeros16, n); // n <= 16 in our uses
+	};
+	push_bin16(16); // issuer
+	push_bin16(16); // grantee
+	out.append("\x01", 1); // Action::GRANT
+	const uint8_t hlc[9] = {0xCF, 0, 0, 0, 0, 0, 0, 0, 0};
+	out.append(hlc, 9);
+	push_bin16(16); // relation_hash
+	const uint8_t seg_header[1] = {(uint8_t)(0x90 + segments)}; // fixarray
+	out.append(seg_header, 1);
+	for (size_t i = 0; i < segments; i++) push_bin16(16);
+	out.append("\xC2", 1); // wildcard: false
+	const uint8_t sig_header[1] = {(uint8_t)(0x90 + sigs)}; // fixarray
+	out.append(sig_header, 1);
+	for (size_t i = 0; i < sigs; i++) {
+		const uint8_t bin64[2] = {0xC4, 0x40}; // bin8, 64
+		out.append(bin64, 2);
+		out.append(zeros64, 64);
+	}
+	return out;
+}
+
+void testSegmentCapRejected() {
+	// §7.4: Segment Count is capped at 8 (v1 accepted any uint8).
+	TEST_ASSERT_THROW(Operation::from_payload(envelopeWith(MAX_OBJECT_SEGMENTS + 1, 1)), std::invalid_argument);
+	// Control: the cap boundary itself decodes past the shape guard (it fails
+	// later on the unknown issuer / signature verification, not here).
+	TEST_ASSERT_THROW(Operation::from_payload(envelopeWith(MAX_OBJECT_SEGMENTS, 1)), std::invalid_argument);
+}
+
+void testSignatureCapRejected() {
+	// §7.4: signature member count is capped at 8 (M <= 8).
+	TEST_ASSERT_THROW(Operation::from_payload(envelopeWith(1, MAX_SIGNATURES + 1)), std::invalid_argument);
+}
+
+void testOversizedPayloadDroppedUnread() {
+	// §7.4: payloads over 64 KB are dropped unread, before any decoding.
+	static const uint8_t zeros[1024] = {0};
+	RNS::Bytes oversized;
+	for (size_t i = 0; i < MAX_PAYLOAD_SIZE / sizeof(zeros); i++) oversized.append(zeros, sizeof(zeros));
+	oversized.append(zeros, MAX_PAYLOAD_SIZE % sizeof(zeros) + 1);
+	TEST_ASSERT_TRUE(oversized.size() > MAX_PAYLOAD_SIZE);
+	TEST_ASSERT_THROW(Operation::from_payload(oversized), std::invalid_argument);
+}
+
 int runUnityTests(void) {
 	UNITY_BEGIN();
 	RUN_TEST(testPreimagesMatchCanonical);
@@ -148,6 +203,9 @@ int runUnityTests(void) {
 	RUN_TEST(testDuplicateMemberRejected);
 	RUN_TEST(testUnsignedPayloadRejected);
 	RUN_TEST(testMalformedPayloadsRejected);
+	RUN_TEST(testSegmentCapRejected);
+	RUN_TEST(testSignatureCapRejected);
+	RUN_TEST(testOversizedPayloadDroppedUnread);
 	return UNITY_END();
 }
 

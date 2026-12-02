@@ -134,6 +134,11 @@ RNS::Bytes Operation::to_payload() const {
 }
 
 /*static*/ Operation Operation::from_payload(const RNS::Bytes& data) {
+	// §7.4 pre-parse limits: oversized payloads are dropped unread, before any
+	// decoding work.
+	if (data.size() > MAX_PAYLOAD_SIZE) {
+		throw std::invalid_argument("payload exceeds the 65536-byte pre-parse limit (§7.4); dropped unread");
+	}
 	// NB: never feed empty data to MsgPack::Unpacker — feed() indexes the
 	// element list unconditionally and would read out of bounds.
 	if (!data) {
@@ -191,6 +196,9 @@ RNS::Bytes Operation::to_payload() const {
 			throw std::invalid_argument("object_hashes must be an array of 16-byte blobs");
 		}
 		size_t count = u.unpackArraySize();
+		if (count > MAX_OBJECT_SEGMENTS) {
+			throw std::invalid_argument("at most 8 object segments are allowed (§7.4)");
+		}
 		object_hashes.reserve(count);
 		for (size_t i = 0; i < count; i++) {
 			MsgPack::bin_t<uint8_t> b;
@@ -210,6 +218,9 @@ RNS::Bytes Operation::to_payload() const {
 		size_t count = u.unpackArraySize();
 		if (count == 0) {
 			throw std::invalid_argument("signatures must be a non-empty array of 64-byte blobs");
+		}
+		if (count > MAX_SIGNATURES) {
+			throw std::invalid_argument("at most 8 signatures are allowed (§7.4)");
 		}
 		signatures.reserve(count);
 		for (size_t i = 0; i < count; i++) {
