@@ -180,11 +180,11 @@ class RfedDeltaSync:
                     # Remembering is best-effort; failure doesn't affect correctness.
                     pass
                 receiver.apply_payload(decoded.delta)
-                except BudgetExhausted as exc:
-                    # §7.4 node-level budget: defer, never drop. The live
-                    # fanout message is transient, but the rfed node retains
-                    # it in its deferred queue for the next offline catch-up.
-                    print(f"dacar: {exc} — fanout delta deferred (recover via pull, §7.4)", file=sys.stderr)
+            except BudgetExhausted as exc:
+                # §7.4 node-level budget: defer, never drop. The live
+                # fanout message is transient, but the rfed node retains
+                # it in its deferred queue for the next offline catch-up.
+                print(f"dacar: {exc} — fanout delta deferred (recover via pull, §7.4)", file=sys.stderr)
             except Exception:
                 # A malformed/forged fanout payload is dropped, not fatal —
                 # matches DeltaReceiver.apply_payload's own swallow contract.
