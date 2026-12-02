@@ -33,6 +33,7 @@ Typical use (sender, to a known target destination)::
 
 from __future__ import annotations
 
+import sys
 from typing import List
 
 import LXMF

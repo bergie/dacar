@@ -40,12 +40,13 @@ Typical use::
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Optional
 
 import RNS
 
 import dacar.serialization
-from dacar.delta import DeltaReceiver
+from dacar.delta import BudgetExhausted, DeltaReceiver
 from dacar.naming import RFED_TOPIC
 from dacar.transport.rfed_compact import unwrap_dacar_delta, wrap_dacar_delta
 from rfed.channel import derive_channel
