@@ -341,7 +341,7 @@ Only single-identity entries (threshold 1) are stored; Threshold Group keysets (
 
 ### 13.8 `outbox.msgpack` — Unpublished Deltas
 
-A MessagePack array of raw §5.3 transport payloads — signed Operations issued locally but not yet published via RFed (§11.1) or LXMF (§11.2), in issuance order:
+A MessagePack array of raw transport payloads — §5.3 v1 arrays or §5.5 versioned envelopes — signed Operations issued locally but not yet published via RFed (§11.1) or LXMF (§11.2), in issuance order:
 
 ```json
 [ <payload bytes>, ... ]
@@ -351,7 +351,7 @@ A MessagePack array of raw §5.3 transport payloads — signed Operations issued
 
 ### 13.9 `sent.msgpack` — Published Deltas (Durable Replay Log)
 
-A MessagePack array of raw §5.3 transport payloads — signed Operations this node has published (own issuance), as exact signed bytes, in publication order:
+A MessagePack array of raw transport payloads — §5.3 v1 arrays or §5.5 versioned envelopes — signed Operations this node has published (own issuance), as exact signed bytes, in publication order:
 
 ```json
 [ <payload bytes>, ... ]
