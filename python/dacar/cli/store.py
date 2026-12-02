@@ -24,10 +24,11 @@ from __future__ import annotations
 
 import configparser
 import os
+import re
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import RNS
 from dacar import serialization
@@ -286,6 +287,51 @@ class Ledger:
         return self.rows.get(self.key_for(tuple_hash))
 
 
+# Option keys and sections this implementation knows how to write (§13.2).
+# Anything else is preserved verbatim on rewrite, so keys written by newer or
+# foreign implementations — e.g. ``anchor_pq_commitments`` (§4.1.1) — survive
+# a downgrade/upgrade round-trip instead of silently unpinning an anchor.
+# ``legacy{N}`` salt keys are matched by pattern; every other ``legacy*``-style
+# key is treated as unknown.
+_KNOWN_CONFIG_KEYS: Dict[str, Set[str]] = {
+    "salt": {"primary"},
+    "trust": {"anchors", "authoritative"},
+    "policy": {"deletion_horizon_days"},
+    "rfed": {"topic", "node"},
+    "lxmf": {"proprietor"},
+}
+_LEGACY_KEY_RE = re.compile(r"^legacy\d+$")
+
+
+def _is_known_config_key(section: str, key: str) -> bool:
+    known = _KNOWN_CONFIG_KEYS.get(section)
+    return known is not None and (key in known or bool(_LEGACY_KEY_RE.match(key)))
+
+
+def _preserve_unknown_config_keys(
+    parser: configparser.ConfigParser, existing: configparser.ConfigParser
+) -> None:
+    """Carry unknown option keys and sections from the on-disk config (§13.2).
+
+    Known keys are always rewritten from the call's arguments, including the
+    removal of known-optional keys this write intentionally omits. Unknown
+    keys are appended after the known keys of their section; unknown sections
+    are appended after the known sections, in their on-disk order. Stores
+    without unknown keys produce byte-identical output to the previous writer.
+    """
+    for section in existing.sections():
+        for key, value in existing[section].items():
+            if _is_known_config_key(section, key):
+                # Never resurrect a known-optional key this write omitted
+                # (e.g. [lxmf] proprietor removed; section may not exist).
+                if parser.has_section(section) and not parser.has_option(section, key):
+                    parser.remove_option(section, key)
+                continue
+            if not parser.has_section(section):
+                parser.add_section(section)
+            parser.set(section, key, value)
+
+
 class Store:
     """A dacar node store directory and its persistence operations.
 
@@ -437,6 +483,13 @@ class Store:
             parser["rfed"]["node"] = rfed_node.hex()
         if lxmf_proprietor is not None:
             parser["lxmf"] = {"proprietor": lxmf_proprietor.hex()}
+        if self.config_path.exists():
+            # §13.2 unknown-key preservation: keep keys/sections written by
+            # other implementations so a rewrite can never silently unpin an
+            # anchor (e.g. by dropping anchor_pq_commitments).
+            existing = configparser.ConfigParser()
+            existing.read(self.config_path)
+            _preserve_unknown_config_keys(parser, existing)
         with open(self.config_path, "w") as fh:
             parser.write(fh)
         os.chmod(self.config_path, SECRET_MODE)

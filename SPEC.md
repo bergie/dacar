@@ -44,6 +44,18 @@ Every Dacar-enabled service node MUST be configured out-of-band with one or more
    >
    > **Identity Hash Requirement (verify-on-ingest):** An Operation's Issuer Hash and Grantee Hash MUST carry these canonical RNS identity hashes. Verify-on-ingest (§11.2.4) resolves a single-identity Issuer to its Ed25519 public key by recalling the `RNS.Identity` behind this hash from the network's announce store; an Issuer Hash that is not a recallable RNS identity hash (for example, a hash of the Ed25519 signing key alone) cannot be authenticated and MUST be dropped. Threshold Group IDs are exempt — being composite, they are resolved via explicit keyset registration rather than recall.
    >
+#### 4.1.1 PQ Commitment (optional, out-of-band)
+
+A Root Trust Anchor MAY additionally be configured with a **PQ commitment**: the **full SHA-256 hash (32 bytes)** of the anchor's ML-DSA-65 public key (FIPS 204), delivered out-of-band with the anchor configuration — never over Dacar's own transports. Commitments deliberately use the full 32-byte SHA-256 rather than the truncated 16-byte identity-hash convention: PQ keys are large and are only ever referenced by this hash, so the reference must be collision-resistant in full.
+
+**Pinning takes effect at configuration, not at fetch.** A node that has a configured PQ commitment for an anchor and **implements the pinned suite's verification** (the suite is registered per §5.4 and its suite byte recognized) treats that anchor as **hybrid-pinned from the moment the commitment is configured**: v1-only Deltas purporting to come from that anchor MUST be rejected by that node, whether or not the PQ public key has been fetched. Deltas under the pinned suite verify only after the key has been fetched and `SHA-256(pk) == commitment` holds; until then verification fails — fail-closed in both directions.
+
+A node that holds a PQ commitment for an anchor whose pinned suite it does not implement cannot enforce the floor. Such a node MUST surface a visible warning (e.g. `pin configured but not enforced`) in its CLI output or logs, so an operator never mistakes an inert pin for protection. A v1-only node without a configured commitment behaves exactly as before.
+
+**Soft transition.** The per-anchor **soft-transition flag** (§13.2) suspends the pin's v1 rejection for that anchor: while set, a suite-capable node accepts v1-only Deltas from the anchor for a planned migration window. Nodes MUST surface the flag as an active warning whenever it is set, and it MUST be cleared once the migration completes (e.g., after active grants have been re-issued under the pinned suite).
+
+**Scope.** In this version, PQ commitments apply only to **single-identity anchors**. A commitment configured for an anchor that is a Threshold Group (per §4.1's keyset registration) MUST be rejected at configuration load (fail-closed); commitment semantics for groups arrive with Group ID v2.
+
 ### 4.2 Genesis Operations
 For each configured Root Trust Anchor X (single or threshold), the node assumes an implicit Genesis Tuple: (*, admin, X, X). This ensures anchors independently possess terminal delegation authority.
 The Genesis Tuple is never serialized, hashed, or transmitted — it exists solely to justify the direct identity-match termination rule in §7.2
@@ -67,6 +79,36 @@ Operations MUST be signed using Ed25519. For Threshold Groups, the operation MUS
 ### 5.3 The Transport Payload
 The Operation is serialized for transport as a MessagePack Array:
 [ <16-byte issuer>, <16-byte grantee>, <action_int>, <hlc_int>, <16-byte relation_hash>, <array_of_16-byte_segment_hashes>, <wildcard_bool>, [<64-byte_sig_1>, ..., <64-byte_sig_N>] ]
+### 5.4 Signature Suites
+
+Every Dacar Operation belongs to a **signature suite**, identified by a 1-byte value. Suite agility lets verifiers require a stronger authentication level for an issuer without touching v1 semantics:
+
+| Suite | Status | Construction |
+|---|---|---|
+| `0x01` | **Active (v1)** | Ed25519 only, over the §5.2 pre-image, exactly as specified there. The suite byte does **not** appear in the §5.2 pre-image; v1 signatures remain byte-compatible with all existing implementations. |
+| `0x02` | Reserved | Reserved for a hybrid suite (Ed25519 plus an additional FIPS 204 signature). Its pre-image, body layout, and verification rules are registered with the suite when it is activated; until then, `0x02` payloads MUST be rejected. |
+| `0x00` | Invalid | MUST be rejected. |
+
+Implementations MUST reject unknown suite values fail-closed.
+
+**Versioned pre-image rule (suites ≥ 0x02).** The signed pre-image for every suite except `0x01` begins with the suite byte, followed by that suite's own field layout. All pre-image fields MUST be fixed-width or carry an explicit length, so two distinct field-boundary choices can never produce the same pre-image bytes. (The §5.2 fields already satisfy this: all are fixed-width, and the only variable part — the segment array — has its length given by the preceding Segment Count byte.) Every future signature is thereby domain-separated from v1 and from every other suite by construction. Any suite that serializes pre-image or body fields with MessagePack MUST use **deterministic, canonical MessagePack** — shortest-form integer, string, and bin headers, and sorted keys if maps are ever used — so two implementations cannot produce different valid encodings of the same logical fields.
+
+**Tuple Hash invariance.** The Tuple Hash (§6.1) MUST remain independent of the signature suite: it is computed identically for v1 and every future suite, so Grants and Revocations issued under different suites resolve against each other in one LWW-Element-Set. Suite agility lives only in the signature layer (§5.2/§5.4) and the transport envelope (§5.5), never in the state layer (§6).
+
+### 5.5 The Versioned Transport Envelope
+
+A §5.3 v1 payload is a MessagePack array whose element [0] is 16 bytes. Future-suite payloads travel as a MessagePack **2-element array**:
+
+```
+[ <suite_byte>, <body> ]
+```
+
+where `suite_byte` is an unsigned integer ≥ `0x02` (the reserved suites of §5.4) and `<body>` is the registered suite's own MessagePack structure.
+
+**Dispatch.** A v1 receiver that encounters such a payload MUST drop it as malformed — element [0] is not a 16-byte identity hash, so the §5.3 decoder rejects it before any field access — which is fail-closed and requires no change to v1 receivers. A suite-aware receiver MUST dispatch on the suite byte and MUST NOT interpret a suite-`0x01` payload as anything but a v1 payload. A deployment MAY carry v1 and future-suite payloads on the same transport; each is verified under its own suite.
+
+**Verdict reservation (§8).** A future version of the §8.5 Verdict Receipt that carries additional signature suites MUST reuse this same `[ <suite_byte>, <body> ]` envelope convention, so one dispatch rule covers all signed Dacar payloads.
+
 ## 6. The Authorization State (CRDT)
 The global state is an LWW-Element-Set that maps a unique **Tuple Hash** to an HLC timestamp.
 ### 6.1 The Tuple Hash Calculation
@@ -77,6 +119,9 @@ The Tuple Hash is calculated as the SHA-256 hash over a packed binary array comp
 **Single-Delta Update Rule:** When receiving an Operation, the node updates the Add Set (A) or Remove Set (R) based on the Action byte, taking the maximum of the incoming HLC timestamp and the existing HLC timestamp.
 > **Tie-Breaking:** If timestamps match exactly, the Tuple is considered revoked (Remove wins).
 >
+> **Suite Invariance (§5.4):** The Tuple Hash does not vary with the signature suite — a v1 Grant and a future-suite Grant for the same logical permission produce the same Tuple Hash and resolve against each other.
+>
+
 ## 7. Evaluation Engine
 ### 7.1 Hypothesis Generation
 When evaluating a request for Object O, Relation r, and Grantee U:
@@ -90,6 +135,18 @@ The engine verifies the Issuer's authority recursively. If the Issuer matches a 
  1. If ANY valid, active Tuple exists in the Deny Hypothesis, the request is **DENIED**.
  2. Else, if ANY valid, active Tuple exists in the Allow Hypothesis, the request is **ALLOWED**.
  3. Else, the request is **DENIED**.
+### 7.4 Parsing Limits & Verification Budget
+
+**Pre-parse length limits.** Receivers MUST enforce byte-length limits **before** parsing — a malformed or hostile payload must never reach a decoder loop, and future-suite signatures are kilobytes: a transport-payload candidate longer than 64 KB MUST be dropped unread; a §5.3 v1 payload must decode to exactly 8 elements; a §5.5 envelope to exactly 2. Within a decoded Delta: Segment Count S ≤ 8, signature member count N ≤ 8 (M ≤ 8 for Threshold Groups), batch length ≤ 32 Deltas per LXMF batch message. Any violation drops the payload before any hashing or signature work.
+
+**Cost-weighted per-message verification budget.** Alongside the §7.2 work bounds (max 10 recursion hops, max 50 visited nodes per request), receivers MUST enforce a per-message budget of **64 verification units**, weighted by each suite's registered verification weight **w**. The suite-`0x01` weight is fixed at **1**. Weights for suites ≥ `0x02` are registered when the suite is activated and MUST be derived from **measured** verification times on the weakest supported hardware class (ESP32-class), not from desktop reference timings. The budget bounds the worst-case verification stall per received message.
+
+**Node-level rolling budget.** Per-message caps do not bound a flood of individually compliant messages. Receivers MUST additionally enforce a node-level rolling budget (default: 4096 units per 60 seconds — **provisional**, to be re-derived from measured ESP32-class verification times rather than treated as a calibrated figure; configurable) that throttles sustained verification load. **On budget exhaustion, a receiver MUST defer** — retaining unprocessed payloads for a later pass (store-and-forward transports already retain the data) — and MUST NOT silently drop them; silent drops lose legitimate grants.
+
+**Never all-or-nothing.** The verification budget does not override §11.2's batch semantics: receivers MUST process batch elements **in order until the budget is exhausted**, applying each verified element, and MUST drop the remainder individually — never rejecting the whole batch. Senders needing larger batches split them across messages; this is a protocol-coordination note, not a receiver relaxation.
+
+**Cheap checks first.** Per element, receivers MUST order verification work: structure and length validation → HLC window (§12) → §9 intake horizon → issuer known → Ed25519 verification → heavier-suite verification last. A Delta that fails any cheap check never reaches the expensive ones, so forged, stale, or replayed traffic costs an attacker nothing but the receiver's parse.
+
 ## 8. Strict Consistency Challenge (Escape Hatch)
 For destructive operations (e.g., wiping storage), eventual consistency is overridden via an **RNS Link** to guarantee synchronous evaluation. To maintain Namespace Label Privacy (§3.3), the local node MUST NOT transmit plaintext strings during the Challenge.
  1. **Local Pre-Check:** The node evaluates locally; if denied, the request fails.
@@ -108,7 +165,9 @@ For destructive operations (e.g., wiping storage), eventual consistency is overr
    [ <1-byte verdict_status>, <8-byte server_hlc>, <32-byte nonce>, <64-byte ed25519_sig> ].
    * verdict_status: 0x01 for ALLOW, 0x00 for DENY.
    * The ed25519_sig MUST be computed over the unpadded binary concatenation of the preceding three fields (verdict_status + server_hlc + nonce).
- 6. **Enforcement:** An invalid signature, mismatched nonce, or DENY verdict fails the operation. An ALLOW verdict proceeds.
+    > **Envelope reservation:** A future version of the Verdict Receipt that carries additional signature suites MUST reuse the `[ <suite_byte>, <body> ]` envelope convention defined in §5.5, so one dispatch rule covers all signed Dacar payloads. The v1 verdict above is unchanged.
+   >
+6. **Enforcement:** An invalid signature, mismatched nonce, or DENY verdict fails the operation. An ALLOW verdict proceeds.
 ## 9. Garbage Collection & Storage Bounds
 To guarantee bounded state growth, Dacar utilizes **Time-Horizon Tombstone Pruning**. However, Garbage Collection must never alter the resolved access state or destroy active re-grants.
  * **The Deletion Horizon:** Nodes enforce a hard horizon of H days (default: 180 days).
@@ -173,6 +232,11 @@ Because targeted Deltas are LXMF messages, they natively support LXMF’s **Pape
  * **Timestamp Manipulation:** Operations projecting >24 hours into the future MUST be rejected to prevent LWW bias.
  * **Partition Penalties:** A demoted administrator's stale grants remain valid on any node that has not yet synced the demotion operation, emphasizing the need for Strict Consistency Challenges on destructive actions.
 
+* **Post-Quantum Threat Model — (a) Forgery of signed policy:** Grants, Revocations, and §8 Verdict Receipts are authenticated by Ed25519. Forgery of a Delta (§5.3) or a Verdict (§8.5) requires breaking Ed25519 itself at forging time. A sufficiently large quantum computer running Shor's algorithm would break this; a harvest-now-decrypt-later adversary would **not**, because nothing about Ed25519 keys or signatures is secret and nothing is recorded today for later attack — the attack surface is the signing keys, not the recorded traffic. Mitigation is *suite agility* (§5.4/§5.5): payloads carry an algorithm identifier inside the signed pre-image so verifiers can require a stronger suite for an issuer without touching v1 semantics.
+* **Post-Quantum Threat Model — (b) Harvest-now-decrypt-later on transport:** RFed channel encryption (§11.1.1), LXMF transport (§11.2), and RNS links are X25519-based; traffic recorded today could be decrypted retroactively once X25519 is broken. This is a property of Reticulum's transports, **outside Dacar's control** — Dacar's payloads are plaintext-by-design once the transport decryption is undone (except the salt-derived hashes, §3.3). The appropriate response is upstream Reticulum/LXMF transport agility, not a Dacar-level change; Dacar documents only that recording Deltas creates no *additional* retroactive exposure. Deployments that need long-term confidentiality of their policy history should apply an application-layer envelope (e.g., Factotum or RRCP) around Dacar payloads; Dacar itself provides none.
+* **What a recorded Delta reveals to a passive observer:** the Issuer and Grantee identity hashes (stable pseudonyms, correlatable across Deltas), the tuple structure (segment count, wildcard flag, deny-vs-allow relation family), timestamps, and — on RFed — the publishing node's transport identity.
+* **What a recorded Delta does not reveal:** the Object and Relation plaintext labels, which remain protected by the Privacy Salt (§3.3) as long as the salt stays secret; a passive observer cannot enumerate which permissions exist, only their hash topology. The salt is a *long-lived* secret: an observer recording hash-bearing Deltas today can dictionary-attack them retroactively if the salt is later compromised — a confidentiality-at-rest concern (bounded by §9 pruning, which limits how much hash history is retained), not a signature concern.
+
 ## 13. Local Node Store
 
 How a node persists its configuration, signing identity, HLC, CRDT state, aliases, plaintext ledger, issuer-identity cache, and outbox is an **implementation choice** — a node MAY use a relational database, a key-value store, cloud storage, or no persistence at all. This section defines a **recommended file-based layout** that implementations are **encouraged** to adopt when they persist to the local filesystem, so that independently-developed CLIs (e.g. the Python and JavaScript reference implementations) can read and write the **same** store directory interchangeably.
@@ -194,10 +258,12 @@ The store directory (conventionally `~/.dacar/`, mode `0700`) contains loose fil
 | `outbox.msgpack` | `0600` | Locally-issued, not-yet-published Deltas (§11, §13.8) |
 | `sent.msgpack` | `0600` | Durable replay log of published Deltas (§11, §13.9) |
 | `identity` | `0600` | Node signing identity private key (§13.10) |
+| `pq_public_keys.msgpack` | `0600` | PQ public-key cache (§13.12) |
+| `identity_pq` | `0600` | Node PQ signing seed (§13.13) |
 
 Secret records (the salt, CRDT state, plaintext labels, and node-local signed payloads) are `0600`; the HLC and aliases are `0644` (they carry no secret material). Modes SHOULD be set explicitly (independent of umask).
 
-`identities.msgpack`, `outbox.msgpack`, and `sent.msgpack` are **lazy**: a fresh `init` SHOULD NOT create them. They appear only when first written (first issuer remembered / first Delta queued or published).
+`identities.msgpack`, `outbox.msgpack`, `sent.msgpack`, and `pq_public_keys.msgpack` are **lazy**: a fresh `init` SHOULD NOT create them. They appear only when first written (first issuer remembered / first Delta queued or published / first PQ public key cached).
 
 ### 13.2 `config` — INI
 
@@ -212,6 +278,8 @@ legacy1 = <64 hex chars>   # optional
 [trust]
 anchors = <16-byte hex>, <16-byte hex>, ...   # Root Trust Anchors (§4.1)
 authoritative = <16-byte hex>                  # optional
+anchor_pq_commitments = <anchor_hex>=<64-hex>, ...   # optional; full SHA-256 PQ commitments (§4.1.1)
+anchor_soft_transition = <anchor_hex>, ...           # optional; per-anchor v1 grace flag (§4.1.1)
 
 [policy]
 deletion_horizon_days = <int>                 # §9, default 180
@@ -221,7 +289,7 @@ topic = <string>            # §11.1, default dacar.policy.v1
 node = <16-byte hex>         # optional: the rfed peer to publish to
 ```
 
-The `anchors` value is a comma-separated list of 16-byte RNS identity hashes (hex). `authoritative` is a single identity hash (optional). Hex values are lowercase, no `0x` prefix.
+The `anchors` value is a comma-separated list of 16-byte RNS identity hashes (hex). `authoritative` is a single identity hash (optional). Hex values are lowercase, no `0x` prefix. **Unknown-key preservation:** implementations MUST preserve option keys and sections they do not recognise when rewriting the `config` file, or refuse to rewrite it entirely — an implementation that silently drops unknown keys would, for example, discard `anchor_pq_commitments` on rewrite and thereby unpin an anchor with no warning (a fail-open regression). Malformed values in the optional keys (wrong hex length, malformed pairs) MUST cause a configuration parse error at load time (fail-closed), never a silent skip. Conformance tests MUST cover unknown-key round-tripping.
 
 ### 13.3 `clock.msgpack` — HLC
 
@@ -308,3 +376,17 @@ Implementations adopting this file layout SHOULD produce a store in which every 
  * `identity remember` writes the 32-byte Ed25519 public key to `identities.msgpack`.
 
 The canonical Python `Store` is the reference implementation; other implementations SHOULD match its on-disk bytes.
+
+### 13.12 `pq_public_keys.msgpack` — PQ Public-Key Cache
+
+A MessagePack **map with a version key**, so future key formats can evolve without ambiguity:
+
+```json
+{ "version": 1, "keys": { "<32-byte-hex PQ commitment>": <raw PQ public key bytes> } }
+```
+
+Keys are the **full 32-byte SHA-256 hash** of the raw public key (the §4.1.1 PQ commitment — deliberately not the truncated 16-byte identity-hash convention). Lazy: not created by `init`; appears when the first PQ public key is cached. Entries whose key hash does not match the SHA-256 of the stored value MUST be dropped on load (defensive, mirroring §13.7). This record is **not** an extension of `identities.msgpack` (§13.7), which remains exactly as specified — v1 files stay byte-identical (§13.11).
+
+### 13.13 `identity_pq` — Node PQ Signing Seed
+
+The node's ML-DSA-65 private key, persisted as its **32-byte seed** (FIPS 204 seeds deterministically derive the expanded key). File mode `0600`; contents are exactly the 32 seed bytes, with no envelope. The seed MUST be generated from a dedicated CSPRNG and **MUST NEVER be derived from the node's RNS identity key or any other classical key**: Shor's algorithm recovering an Ed25519/X25519 private key from public material must not cascade into the PQ seed, or the hybrid layer adds nothing. The seed is backed up and rotated alongside `identity` (§13.10), never after it. A store without this file is simply a v1 node; adding it never modifies any existing record, so stores created by any implementation remain fully interoperable (§13.11).

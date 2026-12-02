@@ -5,6 +5,20 @@ All notable changes to Dacar will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added (Spec)
+
+- Post-quantum suite-agility groundwork in `SPEC.md` (work doc #19, draft in `docs/draft-post-quantum.md`): new §5.4 (signature suite registry — 0x01 is v1 Ed25519 byte-unchanged, 0x02 reserved for a hybrid FIPS 204 suite — plus the versioned, canonical pre-image rule with a deterministic/canonical-MessagePack mandate for future suites, and Tuple Hash suite-invariance), §5.5 (versioned `[suite, body]` transport envelope with fail-closed v1 dispatch, verified empirically against all three reference implementations, and the §8 verdict envelope reservation), §7.4 (pre-parse length limits, a cost-weighted 64-unit per-message verification budget with a provisional node-level rolling budget that defers — never silently drops — on exhaustion, and cheap-checks-first ordering, preserving §11.2's never-all-or-nothing batch semantics), §4.1.1 (optional out-of-band root-anchor PQ commitment — full 32-byte SHA-256, not truncated — pinning effective at configuration for suite-capable nodes with a mandatory `pin configured but not enforced` warning on v1-only nodes, defined soft-transition semantics, single-identity scope until Group ID v2, and the `[trust]` config keys `anchor_pq_commitments` / `anchor_soft_transition`), §12 (post-quantum threat model separating forgery-of-policy from harvest-now-decrypt-later, plus what a recorded Delta reveals and does not, and a pointer to application-layer envelopes for long-term policy-history confidentiality), and §13.12/§13.13 (versioned `pq_public_keys.msgpack` cache and the raw 32-byte `identity_pq` seed file, which must never be derived from the RNS identity key). v1 wire formats, signatures, and store files are byte-identical; delegated-issuer key binding, suite floors for non-anchor issuers, the 0x02 body layout, PQ public-key distribution, and Group ID v2 are deliberately held for the 2.0 revision (see the draft's Phase B revision agenda).
+
+### Fixed (Python)
+
+- `Store.save_config`/`_write_config` no longer silently drop unknown option keys and sections from the INI `config` (SPEC 1.8 §13.2 unknown-key preservation): keys written by newer implementations — e.g. the §4.1.1 `anchor_pq_commitments` — now survive a rewrite instead of silently unpinning an anchor. Known-optional keys that a write intentionally omits are not resurrected; stores without unknown keys produce byte-identical output as before. Conformance tests in `tests/test_pq_groundwork.py` (fail-closed §5.5 envelope dispatch + unknown-key preservation).
+
+### Fixed (JavaScript)
+
+- `DacarStore.saveConfig` no longer silently drops unknown option keys and sections from the INI `config` (SPEC 1.8 §13.2 unknown-key preservation), matching the Python fix. Conformance tests in `test/pq-groundwork.test.js`.
+
 ## [1.7.0] - 2026-11-24
 
 ### Changed (JavaScript)

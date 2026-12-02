@@ -175,7 +175,11 @@ export class DacarStore {
 
   /** @param {StoreConfig} config */
   async saveConfig(config) {
-    await this._adapter.set(NS, CONFIG_RECORD, _encodeConfigIni(config));
+    // §13.2 unknown-key preservation: carry option keys/sections written by
+    // other implementations (e.g. `anchor_pq_commitments`) across rewrites so
+    // an older CLI can never silently unpin an anchor.
+    const current = await this._adapter.get(NS, CONFIG_RECORD);
+    await this._adapter.set(NS, CONFIG_RECORD, _encodeConfigIni(config, current ? _unknownConfigKeys(current) : null));
   }
 
   /**
@@ -614,37 +618,77 @@ export class AliasRegistry {
  * Encode a {@link StoreConfig} as the INI text `configparser` would write
  * (sections `[salt]`/`[trust]`/`[policy]`/`[rfed]`, `key = value`, a blank
  * line after each section, trailing blank line). Byte-identical to Python's
- * `Store.save_config` output.
+ * `Store.save_config` output. Unknown option keys/sections carried over from
+ * the on-disk config (§13.2) are appended after their section's known keys
+ * (unknown sections after the known ones), matching the Python writer.
  * @param {StoreConfig} config
+ * @param {Array<[string, Array<[string, string]>]>} [unknown] preserved unknown keys, grouped by section
  * @returns {Uint8Array}
  */
-function _encodeConfigIni(config) {
-  let out = "";
-  out += "[salt]\n";
-  out += `primary = ${toHex(config.primarySalt)}\n`;
+function _encodeConfigIni(config, unknown = null) {
+  /** @type {Map<string, string[]>} */
+  const bySection = new Map();
+  const put = (section, key, value) => {
+    if (!bySection.has(section)) bySection.set(section, []);
+    bySection.get(section).push(`${key} = ${value}`);
+  };
+  put("salt", "primary", toHex(config.primarySalt));
   for (let i = 0; i < config.legacySalts.length && i < MAX_LEGACY_SALTS; i++) {
-    out += `legacy${i} = ${toHex(config.legacySalts[i])}\n`;
+    put("salt", `legacy${i}`, toHex(config.legacySalts[i]));
   }
-  out += "\n";
-  out += "[trust]\n";
-  out += `anchors = ${config.anchors.map(toHex).join(", ")}\n`;
-  if (config.authoritative) out += `authoritative = ${toHex(config.authoritative)}\n`;
-  out += "\n";
-  out += "[policy]\n";
-  out += `deletion_horizon_days = ${config.horizonDays}\n`;
-  out += "\n";
-  out += "[rfed]\n";
-  out += `topic = ${config.rfedTopic}\n`;
-  if (config.rfedNode) out += `node = ${toHex(config.rfedNode)}\n`;
-  out += "\n";
+  put("trust", "anchors", config.anchors.map(toHex).join(", "));
+  if (config.authoritative) put("trust", "authoritative", toHex(config.authoritative));
+  put("policy", "deletion_horizon_days", String(config.horizonDays));
+  put("rfed", "topic", config.rfedTopic);
+  if (config.rfedNode) put("rfed", "node", toHex(config.rfedNode));
   // [lxmf] is written only when a proprietor is set (lazy section, Python
   // parity — configparser writes sections only when populated).
   if (config.lxmfProprietor) {
-    out += "[lxmf]\n";
-    out += `proprietor = ${toHex(config.lxmfProprietor)}\n`;
+    put("lxmf", "proprietor", toHex(config.lxmfProprietor));
+  }
+  if (unknown) {
+    for (const [section, entries] of unknown) {
+      for (const [key, value] of entries) put(section, key, value);
+    }
+  }
+  let out = "";
+  for (const section of bySection.keys()) {
+    out += `[${section}]\n`;
+    for (const line of bySection.get(section)) out += `${line}\n`;
     out += "\n";
   }
   return new TextEncoder().encode(out);
+}
+
+/** Option keys/sections this implementation writes (§13.2). Keys not listed
+ * here — and sections not listed — are preserved verbatim on rewrite; the
+ * `legacy{N}` salt keys are matched by pattern.
+ * @type {Record<string, Set<string>>} */
+const KNOWN_CONFIG_KEYS = {
+  salt: new Set(["primary"]),
+  trust: new Set(["anchors", "authoritative"]),
+  policy: new Set(["deletion_horizon_days"]),
+  rfed: new Set(["topic", "node"]),
+  lxmf: new Set(["proprietor"]),
+};
+
+/** @param {string} section @param {string} key @returns {boolean} */
+function _isKnownConfigKey(section, key) {
+  const known = KNOWN_CONFIG_KEYS[section];
+  return Boolean(known && (known.has(key) || /^legacy\d+$/.test(key)));
+}
+
+/** Collect unknown option keys/sections from an on-disk config (§13.2).
+ * @param {Uint8Array} bytes
+ * @returns {Array<[string, Array<[string, string]>]>}
+ */
+function _unknownConfigKeys(bytes) {
+  const out = [];
+  for (const [section, entries] of _parseIni(bytes)) {
+    const unknown = [...entries].filter(([key]) => !_isKnownConfigKey(section, key));
+    if (unknown.length) out.push([section, unknown]);
+  }
+  return out;
 }
 
 /**
