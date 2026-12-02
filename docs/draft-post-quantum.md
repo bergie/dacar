@@ -126,7 +126,7 @@ Reference text preserved below for review traceability.
 
 ## C. Phase B — revision agenda (six fixes from reviewer 2; held until resolved)
 
-**Resolved since this section was drafted:** R1 is resolved by verification (§G.1) — the native FIPS 204 `ctx` parameter is supported by all three libraries; R6 is decided (D8). R2–R5 carry reviewer-supplied design anchors (§G.1) and remain for the formal revision brief. The second reviewer's offer to write that brief is pending the human's decision.
+**Resolved since this section was drafted:** R1 is resolved by verification (§G.1) — the native FIPS 204 `ctx` parameter is supported by all three libraries, and the reviewer reconfirmed the exact construction (`0x02 ‖ <§5.2 fields> ‖ <signer_pq_commitment>` with `dacar.suite.0x02.delta` as the ctx parameter). R2/R3/R4 anchors reconfirmed (§G.1), with R4's sweep sequencing pinned: re-issue active grants as Suite 0x02 from `ledger.msgpack` **before** clearing `anchor_soft_transition`, so late-joining nodes never diverge on historical v1 grants. R6 is decided (D8). R7–R8 (§C.2) are new cross-spec agenda items. The second reviewer's offer to write the formal revision brief is still pending the human's decision.
 
 The second reviewer's offer to turn these into a formal revision brief is pending the human's decision; the items below are the draft's own restatement.
 
@@ -138,6 +138,13 @@ The second reviewer's offer to turn these into a formal revision brief is pendin
 - **R6. Native signing binding (OQ-9 resolved).** Use a tiny `cffi`/`ctypes` wrapper around the **same vendored PQClean `ml-dsa-65` C files** needed for ESP32-S3 (one audited/tested C codebase across both runtimes), or delegate signing to the Node CLI on workstations. Option (c) (pure-Python signing) is unavailable from mldsa-py anyway and would add side-channel exposure on the signing machine. Note: adding the vendored C source is a new dependency — needs explicit approval.
 
 **Held back from 1.8 pending R1–R4:** delegated-issuer key binding, suite floors for non-anchor issuers, the suite 0x02 body definition, PQ public-key distribution (§B6 of draft v2 — now Phase B only), Group ID v2.
+
+### C.2 Cross-spec contract points (Factotum / Volvelle) — new Phase B agenda items
+
+Two contract points between SPEC.md (Phase B) and `../volvelle/docs/factotum-like.md` (Factotum proto registry, `proposals.md` P4) that the revision brief must pin down; the draft deliberately records them without deciding (factotum-like.md is owned by the Volvelle repo — its local AGENTS.md governs any edit there):
+
+- **R7. Factotum proto name and capability mapping for suite 0x02 verification.** `factotum-like.md` §4.2 states `proto=dacar` never changes meaning and PQ/hybrid Dacar key suites arrive as *new registry entries*; `proposals.md` P4 sketches the hybrid composite as `ed25519+ml-dsa` for manifest signing. The revision brief must define (a) the exact proto name under which a Factotum host verifies Suite 0x02 Deltas (candidate: a new `dacar`-derived registry entry such as `dacar-0x02` or the P4 composite name — the choice belongs to the Volvelle registry, not this spec), and (b) how a single ROM capability grant in `factotum/ctl` / a manifest `needs=` line maps to both `proto=dacar` (v1 verification) and the new proto (Suite 0x02 verification) — e.g. whether one grant covers both protos or the ROM declares both — so ROMs never silently drop valid v2 grants and v1 issuers keep working.
+- **R8. Manifest `sig-algo` / `author=` provenance binding aligned with the Dacar PQ commitment.** `factotum-like.md` §2.1–2.2 defines `author=` as a raw public key whose length is declared by `sig-algo`. A hybrid `sig-algo` (e.g. `ed25519+ml-dsa65`) with an inlined author key would carry ~3,968 hex chars (64 for Ed25519 + 3904 for the ML-DSA-65 pk) — acceptable for rngit files on disk, but the alternative aligned with SPEC §4.1.1 is `author=<64-hex-ed25519>:<64-hex-SHA-256-PQ-commitment>`, reusing Dacar's 32-byte commitment convention so Factotum and Dacar can share one `pq_public_keys.msgpack` cache for both Dacar issuers and ROM authors. The revision brief (jointly with Volvelle's P4) must pick and specify the format; the Dacar side's commitment format (§4.1.1) is already stable for this purpose.
 
 ### Reviewer decisions recorded
 
@@ -191,6 +198,8 @@ All licenses are EUPL-1.2-compatible.
 ---
 
 ## F. Test plan (Phase A deliverable in 1.8; Phase B targets pending §C)
+
+**Implementation status (Phase A, this round):** F1's malformed matrix is a named conformance test in all three suites; the §7.4 caps/budget and cheap-checks-first intake are implemented in Python (26 tests) and JavaScript (15 tests); C++ implements the caps (3 Unity tests) — the budget machinery is deferred there pending F5. F2/F3 (KAT, fuzz) remain Phase B targets pending the vendored PQClean source; F5 (ESP32-S3 benchmark measuring Ed25519 *and* ML-DSA-65 verify) is the gate for the registered suite weights.
 
 1. **Cross-implementation conformance baseline:** the §0 malformed-input matrix becomes a named test in all three suites (Python and JS pass empirically today; C++ verified by inspection at `Operation.cpp:149`, same case added as an automated test).
 2. **Known-answer tests:** FIPS 204 ACVP vectors pinned as fixtures in all three implementations; byte-exact cross-implementation tests (Python signs → JS and C++ verify, and reverse), extending the RFed-compact fixture pattern.
