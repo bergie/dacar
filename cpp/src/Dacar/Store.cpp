@@ -622,9 +622,9 @@ const LedgerRow* Ledger::lookup(const RNS::Bytes& tuple_hash) const {
 RNS::Bytes encode_clock_payload(const Clock& clock) {
 	MsgPack::Packer p;
 	p.packMapSize(2);
-	p.pack(std::string("last_ms"));
+	p.pack("last_ms");
 	p.pack(clock.last_ms());
-	p.pack(std::string("logical"));
+	p.pack("logical");
 	p.pack(clock.logical());
 	return RNS::Bytes(p.data(), p.size());
 }
@@ -658,30 +658,30 @@ RNS::Bytes encode_ledger_payload(const Ledger& ledger) {
 	MsgPack::Packer p;
 	p.packMapSize(ledger.rows().size());
 	for (const auto& [key, row] : ledger.rows()) {
-		p.pack(key);
+		p.pack(key.c_str());
 		p.packMapSize(4);
-		p.pack(std::string("object"));
+		p.pack("object");
 		if (row.object.has_value()) {
-			p.pack(*row.object);
+			p.pack(row.object->c_str());
 		}
 		else {
 			p.packNil();
 		}
-		p.pack(std::string("relation"));
+		p.pack("relation");
 		if (row.relation.has_value()) {
-			p.pack(*row.relation);
+			p.pack(row.relation->c_str());
 		}
 		else {
 			p.packNil();
 		}
-		p.pack(std::string("wildcard"));
+		p.pack("wildcard");
 		if (row.wildcard.has_value()) {
 			p.pack(*row.wildcard);
 		}
 		else {
 			p.packNil();
 		}
-		p.pack(std::string("first_seen"));
+		p.pack("first_seen");
 		p.pack(row.first_seen);
 	}
 	return RNS::Bytes(p.data(), p.size());
@@ -710,12 +710,12 @@ Ledger decode_ledger_payload(const RNS::Bytes& data) {
 				if (field == "object" && u.isStr()) {
 					MsgPack::str_t value;
 					u.deserialize(value);
-					row.object = value;
+					row.object = std::string(value.c_str());
 				}
 				else if (field == "relation" && u.isStr()) {
 					MsgPack::str_t value;
 					u.deserialize(value);
-					row.relation = value;
+					row.relation = std::string(value.c_str());
 				}
 				else if (field == "wildcard" && u.isBool()) {
 					row.wildcard = u.unpackBool();
@@ -731,8 +731,8 @@ Ledger decode_ledger_payload(const RNS::Bytes& data) {
 		else if (!skipValue(u)) {
 			break; // non-map value -> alignment lost
 		}
-		ledger._rows.emplace_back(key, row);
-		ledger._index[key] = ledger._rows.size() - 1;
+		ledger._rows.emplace_back(std::string(key.c_str()), row);
+		ledger._index[std::string(key.c_str())] = ledger._rows.size() - 1;
 	}
 	return ledger;
 }
@@ -748,7 +748,7 @@ RNS::Bytes encode_keyring_payload(const Keyring& keyring) {
 	p.packMapSize(singles);
 	for (const auto& [hash, keyset] : keyring.entries()) {
 		if (keyset.threshold() == 1 && keyset.member_public_keys().size() == 1) {
-			p.pack(hash.toHex());
+			p.pack(hash.toHex().c_str());
 			const RNS::Bytes& pub = keyset.member_public_keys().front();
 			p.packBinary(pub.data(), pub.size());
 		}
@@ -772,11 +772,12 @@ Keyring decode_keyring_payload(const RNS::Bytes& data) {
 		if (!u.deserialize(pub) || pub.size() != PUBLIC_KEY_SIZE) {
 			continue; // wrong-length entries are dropped on load (§13.7)
 		}
-		if (!isHexLen(hashHex, HASH_SIZE * 2)) {
+		const std::string hashKey(hashHex.c_str());
+		if (!isHexLen(hashKey, HASH_SIZE * 2)) {
 			continue; // malformed hash -> skip
 		}
 		try {
-			keyring.register_single(parseHex(hashHex, HASH_SIZE, "issuer hash"), RNS::Bytes(pub.data(), pub.size()));
+			keyring.register_single(parseHex(hashKey, HASH_SIZE, "issuer hash"), RNS::Bytes(pub.data(), pub.size()));
 		}
 		catch (const std::invalid_argument&) {
 			continue;
