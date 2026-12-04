@@ -84,7 +84,7 @@ RNS::Bytes DeltaReceiver::handle_push(const RNS::Bytes& request, int64_t now_ms,
 /*static*/ RNS::Bytes DeltaReceiver::pack_ack(size_t applied) {
 	MsgPack::Packer p;
 	p.packMapSize(1);
-	p.pack(std::string("applied"));
+	p.pack("applied");
 	p.pack<uint32_t>((uint32_t)applied);
 	return RNS::Bytes(p.data(), p.size());
 }
