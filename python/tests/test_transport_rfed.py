@@ -2,11 +2,11 @@
 
 The Dacar-specific logic is the compact inner format (raw §5.3 Delta in the
 RTID prelude, no LXMF envelope) routed through verify-on-ingest; the rfed
-machinery (channel derivation, EC envelope, PoW stamp, fanout/pull wire
-format) is exercised in the standalone ``rfed`` package's test suite
+machinery (channel derivation, EC envelope, PoW stamp, hello-gated session
+wire format) is exercised in the standalone ``rfed`` package's test suite
 (https://github.com/bergie/rfed-python) and upstream and is not re-tested
-here. A *fake* ``RFedClient`` records publishes and replays
-``listen_raw``/``pull``, so the adapter is tested without a live Reticulum —
+here. A *fake* RFed v3 ``RFedClient`` records publishes and replays
+``on_message``/``pull``, so the adapter is tested without a live Reticulum —
 mirroring ``javascript/test/transport-rfed.test.js``.
 
 The :meth:`RfedDeltaSync.pull` path unwraps a *real* rfed ``inner_blob``
@@ -27,10 +27,10 @@ from dacar import Action, DeltaReceiver, Keyring, Operation, StateVector, Tuple
 from dacar.hlc import pack, physical_now_ms
 from dacar.namespace import HASH_SIZE, NamespaceHasher, SALT_SIZE
 from dacar.naming import RFED_TOPIC
-from dacar.transport.rfed_compact import unwrap_dacar_delta, wrap_dacar_delta
+from dacar.transport.rfed_compact import unwrap_dacar_delta
+from rfed.blob import wrap_raw_channel_message
 from rfed.channel import derive_channel
-from rfed.constants import HASH_LENGTH
-from rfed.client import PullItem, PullPage, SubscribeResult
+from rfed.client import PullPage, RFedRefused
 from dacar.transport.rfed_sync import RfedDeltaSync
 
 from tests._rns_fixture import ensure_headless
@@ -40,9 +40,7 @@ GRANTEE = bytes(range(HASH_SIZE, HASH_SIZE * 2))
 # Dated "now" so the §9 stale-horizon intake check (wall-clock default used by
 # listen/pull, which call apply_payload without a now_ms override) accepts them.
 HLC = pack(physical_now_ms(), 0)
-NODE = b"\x07" * 16  # any rfed.* destination hash
-#: Default RNS path MTU (multi-hop, with stamp) the compact format must fit.
-RNS_MTU = 500
+NODE = b"\x07" * 16  # the node's rfed.link destination hash
 
 
 def _op(issuer, signer=None):
@@ -55,52 +53,56 @@ def _op(issuer, signer=None):
 
 
 class _FakeRFedClient:
-    """A minimal RFedClient double that records publishes and replays listen/pull.
+    """A minimal RFed v3 client double — one hello-gated link session,
+    channel-name-only calls, deliveries via the ``on_message`` callback.
 
     Mirrors the surface :class:`RfedDeltaSync` relies on (the same surface the
-    real :class:`rfed.client.RFedClient` exposes for application-specific
-    inner formats): ``channel``/``stamp_cost``/``send_publish``/``listen_raw``.
+    real :class:`rfed.client.RFedClient` exposes): ``connect``/``hello``/
+    ``subscribe_raw``/``publish_raw``/``pull``/``on_message``/``close``.
     """
 
     def __init__(self, identity):
         self.identity = identity
-        self.sent = []  # list of (node_hash, rfed_payload)
-        self.fanout_listener = None
-        self.deferred = []  # list of PullItem
-        self.delivery_hash = b"\x09" * 16
+        self.published = []  # list of (channel_name, raw payload)
+        self.on_message = None
+        self.deferred = []  # list of queued inner_blob posts
+        self.connected_node = None
+        self.hello_done = False
         self.subscribed = None
-        self._channel_cache = {}
+        self.closed = 0
 
-    def channel(self, name):
-        if name not in self._channel_cache:
-            ident, chash = derive_channel(name)
-            self._channel_cache[name] = {
-                "identity": ident, "channel_hash": chash, "delivery_hash": b"\x00" * 16,
-            }
-        return self._channel_cache[name]
+    def connect(self, node_hash):
+        self.connected_node = bytes(node_hash)
 
-    def stamp_cost(self, name):
-        return None
+    def hello(self):
+        self.hello_done = True
+        return object()  # the §3.2 six-list; the adapter ignores its contents
 
-    def subscribe(self, node_hash, channel_name, **_kwargs):
-        self.subscribed = (node_hash, channel_name)
-        return SubscribeResult(ok=True, stamp_cost=None)
-
-    def unsubscribe(self, node_hash, channel_name, **_kwargs):
-        return SubscribeResult(ok=True)
-
-    def send_publish(self, node_hash, rfed_payload):
-        self.sent.append((node_hash, bytes(rfed_payload)))
+    def subscribe_raw(self, channel_name, wake=False):
+        if not self.hello_done:
+            raise RFedRefused("no_hello")
+        self.subscribed = (self.connected_node, channel_name)
         return True
 
-    def listen_raw(self, on_fanout):
-        self.fanout_listener = on_fanout
-        return self.delivery_hash
+    def unsubscribe(self, channel_name):
+        return True
 
-    def pull(self, node_hash, channel_name, **_kwargs):
-        items = self.deferred[:]
+    def publish_raw(self, channel_name, payload):
+        if not self.hello_done:
+            raise RFedRefused("no_hello")
+        self.published.append((channel_name, bytes(payload)))
+        return True
+
+    def pull(self, channel_name):
+        if not self.hello_done:
+            raise RFedRefused("no_hello")
+        posts = self.deferred[:]
         self.deferred = []
-        return PullPage(items=items, more_pending=False)
+        return PullPage(posts=posts, more=False)
+
+    def close(self):
+        self.closed += 1
+        self.hello_done = False
 
 
 class RfedDeltaSyncTest(unittest.TestCase):
@@ -118,53 +120,16 @@ class RfedDeltaSyncTest(unittest.TestCase):
         keyring = Keyring().register_single(self.issuer, self.identity.sig_pub_bytes)
         return state, DeltaReceiver(state, keyring)
 
-    # -- §11.1 publish: wrap Delta in the compact inner format ---------------
+    # -- v3 session (connect) ------------------------------------------------
 
-    def test_publish_wraps_delta_in_compact_inner_format(self):
-        client = _FakeRFedClient(self.identity)
-        sync = RfedDeltaSync(client=client)
-        delta = _op(self.issuer, signer=self.identity.sig_prv).to_payload()
-
-        rfed_payload = sync.make_payload(delta)
-        self.assertTrue(sync.publish(delta, NODE))
-        self.assertEqual(len(client.sent), 1)
-        node_hash, sent = client.sent[0]
-        self.assertEqual(node_hash, NODE)
-        # The published rfed_payload round-trips to the same Delta via the
-        # compact inner format unwrapper (real EC-decrypt).
-        channel = client.channel(RFED_TOPIC)
-        recovered = unwrap_dacar_delta(
-            inner_blob=rfed_payload[HASH_LENGTH:], channel_identity=channel["identity"]
-        )
-        self.assertEqual(recovered.delta, delta)
-        # The recovered sender identity is the publisher's.
-        self.assertEqual(recovered.sender_pub, self.identity.get_public_key())
-
-    def test_published_payload_fits_under_rns_mtu(self):
-        """A typical 170-byte Delta must fit the 500-byte MTU (work doc #10)."""
-        client = _FakeRFedClient(self.identity)
-        sync = RfedDeltaSync(client=client)
-        delta = _op(self.issuer, signer=self.identity.sig_prv).to_payload()
-        rfed_payload = sync.make_payload(delta)
-        self.assertTrue(sync.publish(delta, NODE))
-        self.assertLessEqual(
-            len(rfed_payload), RNS_MTU,
-            f"rfed_payload is {len(rfed_payload)} bytes (MTU {RNS_MTU}); "
-            "Dacar's compact inner format must fit a typical Delta under MTU",
-        )
-
-    def test_make_payload_rejects_non_bytes(self):
-        sync = RfedDeltaSync(client=_FakeRFedClient(self.identity))
-        with self.assertRaises(TypeError):
-            sync.make_payload("not bytes")  # type: ignore[arg-type]
-
-    # -- §11.1 subscribe: caches the channel and topic ----------------------
-
-    def test_subscribe_caches_channel_and_topic(self):
+    def test_connect_opens_the_v3_session(self):
         client = _FakeRFedClient(self.identity)
         sync = RfedDeltaSync(client=client, topic="dacar.policy.v1")
-        sync.subscribe(NODE)
+        sync.connect(NODE)
+        self.assertEqual(client.connected_node, NODE)
+        self.assertTrue(client.hello_done)
         self.assertEqual(client.subscribed, (NODE, "dacar.policy.v1"))
+        self.assertTrue(sync.connected)
 
     def test_default_topic_is_spec_default(self):
         sync = RfedDeltaSync(client=_FakeRFedClient(self.identity))
@@ -175,44 +140,61 @@ class RfedDeltaSyncTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             RfedDeltaSync(client=None)  # type: ignore[arg-type]
 
+    # -- §11.1 publish: the raw Delta is the payload (no LXMF envelope) ------
+
+    def test_publish_sends_the_delta_verbatim(self):
+        client = _FakeRFedClient(self.identity)
+        sync = RfedDeltaSync(client=client)
+        delta = _op(self.issuer, signer=self.identity.sig_prv).to_payload()
+
+        sync.connect(NODE)
+        self.assertTrue(sync.publish(delta))
+        self.assertEqual(len(client.published), 1)
+        channel_name, sent = client.published[0]
+        self.assertEqual(channel_name, RFED_TOPIC)
+        # The raw Delta bytes are published verbatim — the client wraps them
+        # in the RTID prelude + EC-encrypts; no LXMF serialisation.
+        self.assertEqual(sent, delta)
+
+    def test_publish_throws_before_connect(self):
+        sync = RfedDeltaSync(client=_FakeRFedClient(self.identity))
+        with self.assertRaises(RuntimeError):
+            sync.publish(b"\x01")
+
     # -- §11.1 listen: routes a received Delta through verify-on-ingest ------
 
     def test_listen_routes_received_delta_through_verify_on_ingest(self):
         state, rx = self._receiver()
         client = _FakeRFedClient(self.identity)
         sync = RfedDeltaSync(receiver=rx, client=client)
-        delivery_hash = sync.listen()
-        self.assertEqual(delivery_hash, client.delivery_hash)
+        sync.listen()
+        self.assertIsNotNone(client.on_message)
 
         delta = _op(self.issuer, signer=self.identity.sig_prv).to_payload()
-        channel = client.channel(RFED_TOPIC)
-        wrapped = wrap_dacar_delta(
-            channel_identity=channel["identity"],
-            sender_identity=self.identity,
-            delta=delta,
-        )
-        client.fanout_listener(RFED_TOPIC, channel["identity"], wrapped.inner_blob)
+        # The real client would EC-decrypt + unwrap the RTID prelude and
+        # deliver a DecodedPost(kind="raw"); the fake hands one straight
+        # through.
+        client.on_message(_Post(kind="raw", payload=delta))
 
         self.assertEqual(len(state), 1)
 
-    def test_listen_swallows_malformed_blob(self):
+    def test_listen_swallows_malformed_payload(self):
         """A transport callback must never crash on arbitrary content."""
         state, rx = self._receiver()
         client = _FakeRFedClient(self.identity)
         sync = RfedDeltaSync(receiver=rx, client=client)
         sync.listen()
 
-        channel = client.channel(RFED_TOPIC)
-        client.fanout_listener(RFED_TOPIC, channel["identity"], b"not an rfed blob")
+        client.on_message(_Post(kind="raw", payload=b"not a dacar delta"))
 
         self.assertEqual(len(state), 0)
 
     def test_listen_drops_forged_delta_without_mutating_state(self):
         """A Delta whose signature fails verify-on-ingest is dropped, not applied.
 
-        The compact inner format defers authenticity to the Delta's own Ed25519
-        signature (§5.3 field [7]); a byte-flipped Delta decrypts fine but is
-        rejected by :meth:`DeltaReceiver.apply_payload`.
+        The compact inner format defers authenticity to the Delta's own
+        Ed25519 signature (§5.3 field [7]); a byte-flipped Delta decrypts fine
+        but is rejected by :meth:`DeltaReceiver.apply_payload`.
         """
         state, rx = self._receiver()
         client = _FakeRFedClient(self.identity)
@@ -221,49 +203,73 @@ class RfedDeltaSyncTest(unittest.TestCase):
 
         delta = bytearray(_op(self.issuer, signer=self.identity.sig_prv).to_payload())
         delta[-1] ^= 0xFF  # flip a bit in the signature
-        channel = client.channel(RFED_TOPIC)
-        wrapped = wrap_dacar_delta(
-            channel_identity=channel["identity"],
-            sender_identity=self.identity,
-            delta=bytes(delta),
-        )
-        client.fanout_listener(RFED_TOPIC, channel["identity"], wrapped.inner_blob)
+        client.on_message(_Post(kind="raw", payload=bytes(delta)))
 
         self.assertEqual(len(state), 0)
 
-    # -- §11.1 pull: unwraps deferred blobs and applies their Deltas ----------
+    def test_listen_ignores_non_raw_deliveries(self):
+        """A stray lxmf-kind delivery must not crash or apply (defensive)."""
+        state, rx = self._receiver()
+        client = _FakeRFedClient(self.identity)
+        sync = RfedDeltaSync(receiver=rx, client=client)
+        sync.listen()
 
-    def test_pull_unwraps_deferred_blobs_and_applies_deltas(self):
+        client.on_message(_Post(kind="lxmf", payload=None))
+
+        self.assertEqual(len(state), 0)
+
+    # -- §11.1 pull: unwraps queued posts and applies their Deltas ------------
+
+    def test_pull_unwraps_queued_posts_and_applies_deltas(self):
         """Exercises the real EC-decrypt unwrap: a true rfed inner_blob."""
         state, rx = self._receiver()
         client = _FakeRFedClient(self.identity)
         sync = RfedDeltaSync(receiver=rx, client=client)
 
-        channel_identity, channel_hash = derive_channel(RFED_TOPIC)
+        channel_identity, _channel_hash = derive_channel(RFED_TOPIC)
         delta = _op(self.issuer, signer=self.identity.sig_prv).to_payload()
-        wrapped = wrap_dacar_delta(
+        wrapped = wrap_raw_channel_message(
             channel_identity=channel_identity,
             sender_identity=self.identity,
-            delta=delta,
+            payload=delta,
         )
-        client.deferred.append(
-            PullItem(channel_hash=wrapped.channel_hash, blob=wrapped.inner_blob)
-        )
+        client.deferred.append(wrapped.inner_blob)
 
-        applied = sync.pull(NODE)
+        sync.connect(NODE)
+        applied = sync.pull()
         self.assertEqual(applied, 1)
         self.assertEqual(len(state), 1)
 
-    def test_pull_drops_foreign_blob_without_crashing(self):
-        """An undecryptable/foreign blob is dropped, not fatal."""
+    def test_pull_drops_foreign_post_without_crashing(self):
+        """An undecryptable/foreign post is dropped, not fatal."""
         state, rx = self._receiver()
         client = _FakeRFedClient(self.identity)
         sync = RfedDeltaSync(receiver=rx, client=client)
-        client.deferred.append(
-            PullItem(channel_hash=b"\x00" * 16, blob=b"not an rfed blob")
+
+        other_identity, _ = derive_channel("dacar.policy.other")
+        wrapped = wrap_raw_channel_message(
+            channel_identity=other_identity,
+            sender_identity=self.identity,
+            payload=b"\x01\x02\x03",
         )
-        self.assertEqual(sync.pull(NODE), 0)
+        client.deferred.append(wrapped.inner_blob)
+
+        sync.connect(NODE)
+        self.assertEqual(sync.pull(), 0)
         self.assertEqual(len(state), 0)
+
+    # -- session end ---------------------------------------------------------
+
+    def test_close_ends_the_session(self):
+        client = _FakeRFedClient(self.identity)
+        sync = RfedDeltaSync(client=client)
+        sync.connect(NODE)
+        self.assertTrue(sync.connected)
+        sync.close()
+        self.assertFalse(sync.connected)
+        self.assertEqual(client.closed, 1)
+        with self.assertRaises(RuntimeError):
+            sync.publish(b"\x01")
 
     # -- receiver required --------------------------------------------------
 
@@ -271,8 +277,22 @@ class RfedDeltaSyncTest(unittest.TestCase):
         sync = RfedDeltaSync(client=_FakeRFedClient(self.identity))
         with self.assertRaises(RuntimeError):
             sync.listen()
+        sync.connect(NODE)
         with self.assertRaises(RuntimeError):
-            sync.pull(NODE)
+            sync.pull()
+
+
+class _Post:
+    """A minimal stand-in for ``rfed.client.DecodedPost`` (only the fields
+    the adapter consumes)."""
+
+    def __init__(self, *, kind, payload):
+        self.kind = kind
+        self.payload = payload
+        self.sender_pub = None
+        self.sender_identity = None
+        self.channel_hash = b"\x00" * 16
+        self.channel_name = RFED_TOPIC
 
 
 class CorePurityTest(unittest.TestCase):
@@ -291,4 +311,4 @@ class CorePurityTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

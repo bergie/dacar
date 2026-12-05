@@ -9,33 +9,39 @@ ingest seam (:meth:`DeltaReceiver.apply_payload`, §11.2) as LXMF and optical
 delivery — **never** through the unauthenticated :meth:`StateVector.merge`
 path. A forged or stale Delta is simply dropped before it can mutate state.
 
-:class:`RfedDeltaSync` wraps a :class:`rfed.client.RFedClient`. A Delta
-travels in Dacar's **compact inner format** (§11.1): the raw §5.3 payload is
-placed straight after the RTID source-identity prelude and EC-encrypted to the
-derived channel identity — no LXMF envelope, which would only duplicate the
-Delta's own destination/source/signature/timestamp and push a typical 170-byte
-Delta past the 500-byte RNS MTU. On receipt the channel is the feed
-discriminator (every message on it is a Dacar Delta), and the recovered Delta
-bytes are fed to the :class:`DeltaReceiver`.
+:class:`RfedDeltaSync` wraps a :class:`rfed.client.RFedClient` — the **RFed
+standard v3** device side (the ``rfed`` 0.2.0 package, mirroring
+``@reticulum/rfed`` 0.11). The device holds **one link** to the node's
+``rfed.link`` destination (RFed §3): :meth:`connect` opens it and identifies,
+the hello gates the session, then subscribe/publish/pull ride the held link
+(§4). A Delta travels in Dacar's **compact inner format** (§11.1.1): the raw
+§5.3 payload is placed straight after the RTID source-identity prelude and
+EC-encrypted to the derived channel identity — no LXMF envelope, which would
+only duplicate the Delta's own destination/source/signature/timestamp. On
+receipt the channel is the feed discriminator (every post on it is a Dacar
+Delta), and the recovered Delta bytes are fed to the :class:`DeltaReceiver`.
+The wire protocol is identical for raw and LXMF posts — the node knows a
+channel as a 16-byte hash and nothing more (RFed §4.2); only this client's
+local decode differs.
 
 §11.2 targeted delivery and §11.3 air-gapped/optical transport still use full
 LXMF framing (:mod:`dacar.transport.lxmf_sync`, Paper Messages); only the RFed
 broadcast channel uses the compact format.
 
 This module is part of the optional transport layer: importing the pure core
-never pulls it in. It depends only on ``rns`` + ``msgpack`` (both already
-declared), so — unlike the LXMF adapters — it needs no extra beyond the
-``transport`` extra's ``rns`` base. It mirrors
-``javascript/src/transport/rfedSync.js``.
+never pulls it in. It depends only on ``rns`` + the ``rfed`` package, so —
+unlike the LXMF adapters — it needs no extra beyond the ``transport`` extra's
+``rns`` base. It mirrors ``javascript/src/transport/rfedSync.js``.
 
 Typical use::
 
     client = RFedClient(identity=me, rns=rns)
     sync = RfedDeltaSync(receiver=DeltaReceiver(state, resolver), client=client)
-    sync.subscribe(node_hash)        # cache the channel's stamp cost
-    sync.listen()                    # receive live fanout Deltas (callback)
-    sync.publish(delta_payload, node_hash)
-    sync.pull(node_hash)             # drain the deferred queue (offline catch-up)
+    sync.connect(node_hash)          # link (§3.1) + hello (§3.2) + raw subscribe (§4.1)
+    sync.listen()                    # receive live fanout Deltas (client.on_message)
+    sync.publish(delta_payload)      # fire-and-forget §4.2 post (stamps at the announced cost)
+    sync.pull()                      # drain queued posts (§4.4)
+    sync.close()                     # end the session
 """
 
 from __future__ import annotations
@@ -48,7 +54,7 @@ import RNS
 import dacar.serialization
 from dacar.delta import BudgetExhausted, DeltaReceiver
 from dacar.naming import RFED_TOPIC
-from dacar.transport.rfed_compact import unwrap_dacar_delta, wrap_dacar_delta
+from dacar.transport.rfed_compact import unwrap_dacar_delta
 from rfed.channel import derive_channel
 
 __all__ = ["RfedDeltaSync"]
@@ -58,7 +64,7 @@ class RfedDeltaSync:
     """§11.1 RFed Delta broadcast + receive, routed through verify-on-ingest.
 
     Mirrors ``RfedDeltaSync`` in ``javascript/src/transport/rfedSync.js``. The
-    ``client`` is the minimal :class:`~rfed.client.RFedClient` surface
+    ``client`` is the minimal RFed v3 :class:`~rfed.client.RFedClient` surface
     this adapter relies on; tests may inject a fake.
 
     Parameters
@@ -88,167 +94,186 @@ class RfedDeltaSync:
         self._receiver: Optional[DeltaReceiver] = receiver
         self._client = client
         self._topic = topic
+        self._node_hash: Optional[bytes] = None
 
     @property
     def topic(self) -> str:
         """The configured RFed channel name."""
         return self._topic
 
+    @property
+    def connected(self) -> bool:
+        """Whether the adapter holds a connected node session."""
+        return self._node_hash is not None
+
+    def stamp_cost(self) -> Optional[int]:
+        """The node's announced §4.2 post cost, or ``None`` when unknown."""
+        getter = getattr(self._client, "stamp_cost", None)
+        if getter is None:
+            return None
+        if callable(getter):
+            return getter()
+        return getter  # a plain attribute/property value on a fake
+
+    # -- v3 session (RFed §3) -----------------------------------------------
+
+    def connect(self, node_hash: bytes) -> Any:
+        """Open the v3 session to a node: link (§3.1), hello (§3.2), and a
+        raw-mode subscription of the Dacar channel (§4.1).
+
+        Call at least once per session and again after the link drops (the
+        client resets on link close; a dropped subscription ends with the
+        registration, §10).
+
+        Uses ``subscribe_raw`` so incoming posts decode via the Dacar compact
+        inner format, not the LXMF path. Raises on any refusal — a failed
+        session must not be mistaken for a synced one. Returns the hello
+        answer (§3.2 six-list; unused here beyond success, surfaced for
+        callers that want the node's state).
+        """
+        if not isinstance(node_hash, (bytes, bytearray)):
+            raise TypeError("node_hash must be bytes")
+        self._client.connect(bytes(node_hash))
+        answer = self._client.hello()
+        self._client.subscribe_raw(self._topic)
+        self._node_hash = bytes(node_hash)
+        return answer
+
+    def unsubscribe(self) -> bool:
+        """Remove the Dacar subscription (the session itself stays)."""
+        return self._client.unsubscribe(self._topic)
+
     # -- §11.1 publish -----------------------------------------------------
 
-    def make_payload(self, delta_payload: bytes) -> bytes:
-        """Wrap one §5.3 Delta payload in the Dacar compact inner format.
+    def publish(self, delta_payload: bytes) -> bool:
+        """Publish a Delta to the channel (§4.2 post, fire-and-forget delivery).
 
-        Returns the full ``rfed_payload``
-        (``channel_hash ‖ inner_blob ‖ stamp``), EC-encrypted to the derived
-        channel identity and stamped with the cost cached from the last
-        :meth:`subscribe`. The caller sends it via ``client.send_publish``.
+        The client wraps the raw Delta in the RTID prelude + EC-encrypts it to
+        the channel identity (``publish_raw``) and sends it as one §4.2
+        publish on the held link, stamped at the node's announced cost when it
+        asks one. Raises when no session is connected or the node refuses the
+        post (e.g. ``stamp_invalid`` — re-:meth:`connect` to pick up a newer
+        announced cost). Returns ``True`` on acceptance — acceptance ≠ fanout
+        reachability (store-and-forward semantics, §8).
         """
         if not isinstance(delta_payload, (bytes, bytearray)):
             raise TypeError("delta_payload must be bytes")
-        channel = self._client.channel(self._topic)
-        wrapped = wrap_dacar_delta(
-            channel_identity=channel["identity"],
-            sender_identity=self._client.identity,
-            delta=bytes(delta_payload),
-            stamp_cost=self._client.stamp_cost(self._topic),
-        )
-        return wrapped.rfed_payload
-
-    def subscribe(self, node_hash: bytes) -> Any:
-        """Subscribe to the channel on a node, caching its advertised stamp cost.
-
-        Call at least once per session and after any publish seems dropped.
-        """
-        return self._client.subscribe(node_hash, self._topic)
-
-    def unsubscribe(self, node_hash: bytes) -> Any:
-        """Remove the subscription."""
-        return self._client.unsubscribe(node_hash, self._topic)
-
-    def publish(self, delta_payload: bytes, node_hash: bytes) -> bool:
-        """Publish a Delta to the channel (fire-and-forget, §11.1).
-
-        Wraps the Delta in the Dacar compact inner format and sends it as a
-        fire-and-forget DATA packet via :meth:`RFedClient.send_publish`. Call
-        :meth:`subscribe` first so the channel's stamp cost is cached; an
-        unstamped publish may be silently dropped by a cost-enforcing node.
-        Returns ``True`` if the transport accepted the outbound packet,
-        ``False`` otherwise (fire-and-forget: transport acceptance ≠ node
-        storage). Returns the wrapped ``rfed_payload``.
-        """
-        rfed_payload = self.make_payload(delta_payload)
-        return self._client.send_publish(node_hash, rfed_payload)
+        if self._node_hash is None:
+            raise RuntimeError("RfedDeltaSync.publish requires connect(node_hash) first")
+        return bool(self._client.publish_raw(self._topic, bytes(delta_payload)))
 
     # -- §11.1 receive (live fanout) ---------------------------------------
 
-    def listen(self) -> bytes:
+    def listen(self) -> None:
         """Start listening for live fanout Deltas and route each through
         verify-on-ingest (§11.1, §11.2).
 
-        Each delivered ``inner_blob`` is EC-decrypted with the derived channel
-        identity and the recovered Delta is fed to
+        Because the channel was subscribed via ``subscribe_raw``, the client
+        decodes each §3.4 link push with the raw codec and the ``on_message``
+        callback receives a ``DecodedPost`` with ``kind == "raw"``. The
+        ``payload`` is the carried §5.3 Delta, fed to
         :meth:`DeltaReceiver.apply_payload`, which authenticates it by
         signature and swallows any malformed/forged payload so a bad message
         can never crash the transport or mutate state.
-
-        Returns the local ``rfed.delivery`` destination hash.
         """
         if self._receiver is None:
             raise RuntimeError("RfedDeltaSync.listen requires a receiver")
         receiver = self._receiver
 
-        def on_fanout(channel_name: str, channel_identity: Any, inner_blob: bytes) -> None:
+        def on_message(post: Any) -> None:
+            if getattr(post, "kind", None) != "raw":
+                return  # not a raw channel payload
+
+            self._remember_sender(post)
+
             try:
-                decoded = unwrap_dacar_delta(
-                    inner_blob=inner_blob, channel_identity=channel_identity
-                )
-                # Remember the sender identity so future RNS recalls succeed without
-                # needing an announce. Best-effort: decode must still succeed without it.
-                try:
-                    # Extract issuer_hash (field [0]) from the delta to map identity.
-                    decoded_delta = dacar.serialization.unpackb(decoded.delta)
-                    if isinstance(decoded_delta, list) and len(decoded_delta) > 0:
-                        issuer_hash = decoded_delta[0]
-                        if isinstance(issuer_hash, (bytes, bytearray)) and len(issuer_hash) == 16:
-                            RNS.Identity.remember(
-                                bytes(issuer_hash),
-                                bytes(issuer_hash),
-                                decoded.sender_pub,
-                                None,
-                            )
-                except Exception:
-                    # Remembering is best-effort; failure doesn't affect correctness.
-                    pass
-                receiver.apply_payload(decoded.delta)
+                receiver.apply_payload(post.payload)
             except BudgetExhausted as exc:
-                # §7.4 node-level budget: defer, never drop. The live
-                # fanout message is transient, but the rfed node retains
-                # it in its deferred queue for the next offline catch-up.
+                # §7.4 node-level budget: defer, never drop. The rfed node
+                # keeps the post queued for the next pull when the push is
+                # not confirmed; recover via the offline catch-up drain.
                 print(f"dacar: {exc} — fanout delta deferred (recover via pull, §7.4)", file=sys.stderr)
             except Exception:
                 # A malformed/forged fanout payload is dropped, not fatal —
                 # matches DeltaReceiver.apply_payload's own swallow contract.
                 pass
 
-        return self._client.listen_raw(on_fanout)
+        self._client.on_message = on_message
 
-    # -- §11.1 receive (offline catch-up via deferred-queue pull) ----------
+    def _remember_sender(self, post: Any) -> None:
+        """Remember a fanout/pull sender into the RNS identity recall store so
+        future RNS recalls succeed without needing an announce (best-effort:
+        failure never affects correctness).
 
-    def pull(self, node_hash: bytes) -> int:
-        """Drain the node's deferred queue (offline catch-up) and route each
-        blob through verify-on-ingest (§11.1).
+        The delta's issuer hash (field [0]) is inspected to confirm the
+        payload is a Dacar Delta before caching the transport sender's key.
+        """
+        sender_pub = getattr(post, "sender_pub", None)
+        if sender_pub is None:
+            return
+        try:
+            # Extract issuer_hash (field [0]) from the delta to map identity.
+            decoded_delta = dacar.serialization.unpackb(post.payload)
+            if isinstance(decoded_delta, list) and len(decoded_delta) > 0:
+                issuer_hash = decoded_delta[0]
+                if isinstance(issuer_hash, (bytes, bytearray)) and len(issuer_hash) == 16:
+                    RNS.Identity.remember(
+                        bytes(issuer_hash),
+                        bytes(issuer_hash),
+                        bytes(sender_pub),
+                        None,
+                    )
+        except Exception:
+            # Remembering is best-effort; failure doesn't affect correctness.
+            pass
 
-        Each blob is EC-decrypted with the derived channel identity and the
-        recovered Dacar Delta is applied. Foreign/undecryptable blobs are
-        dropped, not fatal. Repeats until the node reports no more pending
-        pages. Returns the count of Deltas newly applied to the CRDT.
+    # -- §11.1 receive (offline catch-up via queued-post pull, §4.4) --------
+
+    def pull(self) -> int:
+        """Drain the node's queued posts for the channel (offline catch-up)
+        and route each through verify-on-ingest (§11.1).
+
+        Each queued post is the EC-encrypted ``inner_blob`` (the node serves
+        it verbatim, as stored — posts are opaque to the node); it is
+        EC-decrypted with the derived channel identity and the recovered Dacar
+        Delta is applied. Foreign/undecryptable posts are dropped, not fatal.
+        Repeats until the node reports no more pending pages. Returns the
+        count of Deltas newly applied to the CRDT.
         """
         if self._receiver is None:
             raise RuntimeError("RfedDeltaSync.pull requires a receiver")
         channel_identity, _channel_hash = derive_channel(self._topic)
         receiver = self._receiver
         applied = 0
-        more_pending = True
-        while more_pending:
-            page = self._client.pull(node_hash, self._topic)
-            for item in getattr(page, "items", ()):  # PullItem / dict-like
-                blob = getattr(item, "blob", None)
-                if blob is None and isinstance(item, dict):
-                    blob = item.get("blob")
-                if blob is None:
-                    continue
+        more = True
+        while more:
+            page = self._client.pull(self._topic)
+            for post in getattr(page, "posts", ()):
                 try:
                     decoded = unwrap_dacar_delta(
-                        inner_blob=blob, channel_identity=channel_identity
+                        inner_blob=post, channel_identity=channel_identity
                     )
-                    # Remember the sender identity so future RNS recalls succeed without
-                    # needing an announce. Best-effort: decode must still succeed without it.
-                    try:
-                        # Extract issuer_hash (field [0]) from the delta to map identity.
-                        decoded_delta = dacar.serialization.unpackb(decoded.delta)
-                        if isinstance(decoded_delta, list) and len(decoded_delta) > 0:
-                            issuer_hash = decoded_delta[0]
-                            if isinstance(issuer_hash, (bytes, bytearray)) and len(issuer_hash) == 16:
-                                RNS.Identity.remember(
-                                    bytes(issuer_hash),
-                                    bytes(issuer_hash),
-                                    decoded.sender_pub,
-                                    None,
-                                )
-                    except Exception:
-                        # Remembering is best-effort; failure doesn't affect correctness.
-                        pass
+                    self._remember_sender(decoded)
                     if receiver.apply_payload(decoded.delta):
                         applied += 1
                 except BudgetExhausted as exc:
                     # §7.4 node-level budget exhausted: DEFER — stop the drain
-                    # and leave the remaining pages pending on the rfed node
+                    # and leave the remaining posts queued on the rfed node
                     # for the next sync (never silently drop, §7.4).
                     print(f"dacar: {exc} — deferring remaining queued Deltas to the next sync", file=sys.stderr)
                     return applied
                 except Exception:
-                    # a foreign/undecryptable blob is dropped, never fatal
+                    # a foreign/undecryptable post is dropped, never fatal
                     pass
-            more_pending = bool(getattr(page, "more_pending", False))
+            more = bool(getattr(page, "more", False))
         return applied
+
+    # -- session end ---------------------------------------------------------
+
+    def close(self) -> None:
+        """Close the session: drop the link (the client's §3.6 semantics — a
+        registration with nothing in it ends at the node). Idempotent."""
+        self._node_hash = None
+        closer = getattr(self._client, "close", None)
+        if closer is not None:
+            closer()

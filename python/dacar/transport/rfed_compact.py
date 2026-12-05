@@ -8,45 +8,41 @@ MTU. Dacar therefore reuses the rfed RTID prelude but carries the raw Delta
 in place of the LXMF tail::
 
     plaintext    = "RTID"(4) ‖ sender_identity_pub(64) ‖ delta
-    inner_blob   = EC_encrypt(channel_identity.X25519_pub, plaintext)
-    rfed_payload = channel_hash(16) ‖ inner_blob ‖ stamp(32)?
+    inner_blob   = EC_encrypt(channel_identity.X25519_pub, plaintext)  # the post
+    publish      = [channel_hash(16), inner_blob, stamp?]              # RFed §4.2
 
 The Delta's own signature is the authenticity check at verify-on-ingest
 (§11.2, :meth:`dacar.delta.DeltaReceiver.apply_payload`); the prelude's
-``sender_identity_pub`` only identifies the transport sender. RFed treats
-``inner_blob`` opaquely, so this is a private agreement between Dacar
-publishers and subscribers, invisible to the Rust/JS RFed nodes and to other
-RFed channel applications (keyed by ``channel_hash``).
+``sender_identity_pub`` only identifies the transport sender. The node knows
+a channel as a 16-byte hash and nothing more (RFed v3 §4.2) — it treats the
+post opaquely — so this is a private agreement between Dacar publishers and
+subscribers, invisible to the Python/JS RFed nodes and to other RFed channel
+applications (keyed by ``channel_hash``).
 
-The generic RTID envelope, stamp contract, and ``RFedClient`` this builds on
-live in the standalone ``rfed`` package
-(https://github.com/bergie/rfed-python); this module holds only the
-Dacar-specific compact format, extracted from the former
-``dacar/rfed/blob.py`` when that client was released as its own pip package.
+Framing (the RTID envelope and the §4.2 stamp) lives in the standalone
+``rfed`` package (0.2.0, the RFed v3 client — https://github.com/bergie/rfed-python):
+the adapter publishes via ``RFedClient.publish_raw`` and tests build posts
+with ``rfed.blob.wrap_raw_channel_message``. This module holds only the
+Dacar-specific unwrap.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 import RNS
 
-from rfed.blob import RfedPayload
-from rfed.channel import delivery_hash_for
 from rfed.constants import MAGIC_LENGTH, MAGIC_RTID, PRELUDE_LENGTH
-from rfed.stamp import generate_channel_stamp
 
 __all__ = [
     "DecodedDacarDelta",
-    "wrap_dacar_delta",
     "unwrap_dacar_delta",
 ]
 
 
 @dataclass(frozen=True)
 class DecodedDacarDelta:
-    """A decoded Dacar compact inner format (§11.1.1) channel message.
+    """A decoded Dacar compact inner format (§11.1.1) channel post.
 
     Unlike the generic rfed LXMF envelope, there is no envelope signature to
     verify here: the carried ``delta`` is self-signed (§5.3 field [7]) and is
@@ -60,68 +56,15 @@ class DecodedDacarDelta:
     sender_identity: RNS.Identity
 
 
-def wrap_dacar_delta(
-    *,
-    channel_identity: RNS.Identity,
-    sender_identity: RNS.Identity,
-    delta: bytes,
-    stamp_cost: Optional[int] = None,
-) -> RfedPayload:
-    """Wrap a §5.3 Delta in the Dacar compact inner format (§11.1.1).
-
-    Builds ``plaintext = MAGIC_RTID ‖ sender_identity_pub(64) ‖ delta``,
-    EC-encrypts it to the channel identity, and frames it with the channel
-    hash + optional PoW stamp — identical framing to
-    :func:`rfed.blob.wrap_channel_message` but carrying the raw Delta instead
-    of an LXMF tail. The Delta's own Ed25519 signature (field [7]) is the
-    authenticity check; no envelope signature is added, so this stays well
-    under the 500-byte RNS MTU for a typical Delta.
-
-    Parameters
-    ----------
-    channel_identity:
-        The derived channel :class:`RNS.Identity` (holds the X25519 key the
-        ``inner_blob`` is encrypted to).
-    sender_identity:
-        The publishing node's :class:`RNS.Identity`; supplies the prelude
-        public key (and, for LXMF messages, the signature — unused here).
-    delta:
-        The raw §5.3 transport payload (already signed by the Issuer).
-    stamp_cost:
-        Cached PoW stamp cost advertised by the node (from the last
-        :meth:`rfed.client.RFedClient.subscribe`). ``None``/``0`` ⇒ no stamp
-        appended.
-    """
-    channel_hash = channel_identity.hash
-    sender_pub = sender_identity.get_public_key()
-    plaintext = MAGIC_RTID + sender_pub + bytes(delta)
-    inner_blob = channel_identity.encrypt(plaintext)
-
-    stamp: Optional[bytes] = None
-    if stamp_cost and stamp_cost > 0:
-        stamp, _ = generate_channel_stamp(channel_hash, inner_blob, stamp_cost)
-
-    rfed_payload = (
-        bytes(channel_hash) + bytes(inner_blob) + (bytes(stamp) if stamp else b"")
-    )
-    return RfedPayload(
-        rfed_payload=rfed_payload,
-        channel_hash=bytes(channel_hash),
-        channel_delivery_hash=delivery_hash_for(channel_identity),
-        inner_blob=bytes(inner_blob),
-        stamp=stamp,
-    )
-
-
 def unwrap_dacar_delta(
     *, inner_blob: bytes, channel_identity: RNS.Identity
 ) -> DecodedDacarDelta:
     """Decrypt a Dacar compact inner format ``inner_blob`` (§11.1.1).
 
-    Inverse of :func:`wrap_dacar_delta`: EC-decrypts with the channel
-    identity, verifies the RTID magic, recovers the sender public key, and
-    returns the carried ``delta`` bytes. The Delta is **not** signature-
-    verified here — that is deferred to verify-on-ingest
+    Inverse of ``rfed.blob.wrap_raw_channel_message``: EC-decrypts with the
+    channel identity, verifies the RTID magic, recovers the sender public
+    key, and returns the carried ``delta`` bytes. The Delta is **not**
+    signature-verified here — that is deferred to verify-on-ingest
     (:meth:`dacar.delta.DeltaReceiver.apply_payload`, §11.2), which
     authenticates the Delta's own Ed25519 signature (field [7]) against the
     Issuer Hash (field [0]) via the :class:`KeyResolver`. A forged or stale

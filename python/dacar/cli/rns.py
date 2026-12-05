@@ -163,8 +163,9 @@ def ensure_node_identity(
     populates it (or ``timeout`` elapses), then returns the identity.
 
     The rfed node announces every ``rfed.*`` destination under one shared
-    identity, so a path request for any of them is answered with an announce
-    that makes that identity recallable by destination hash.
+    identity (v3: the single ``rfed.link``; v1 heritage names remain answered
+    for old-device compat), so a path request for any of them is answered with
+    an announce that makes that identity recallable by destination hash.
 
     ``on_request`` (if given) is invoked once when the path request is sent, so
     the CLI can surface "requesting node identity…" progress to the user.
@@ -259,36 +260,36 @@ def discover_rfed_node(
     rns: "object",
     timeout: int = 30000,
 ) -> bytes:
-    """Autodiscover an rfed node from its ``rfed.node`` announce.
+    """Autodiscover an rfed node from its ``rfed.link`` announce (RFed v3 §2).
 
-    Listens for a validated ``rfed.node`` announce on the live RNS transport
+    Listens for a validated ``rfed.link`` announce on the live RNS transport
     and returns that announce's destination hash — the rfed node's canonical
     identifier (the same hash ``--node <hash>`` accepts and
-    :class:`~rfed.client.RFedClient` recalls to open a link).
+    :class:`~rfed.client.RFedClient.connect` links to).
 
-    The rfed daemon is an external process (dacar ships only the client); it
-    announces ``rfed.node`` and the ``rfed.channel.*`` service destinations
-    under one shared identity. A ``dacar.node`` announce is a *different*
-    thing — it is a dacar peer advertising its own signing identity (the
-    announce invariant, §11.2.4), not an rfed transport node. Discovery
-    therefore filters for ``rfed.node`` announces, not ``dacar.node``, and
-    returns the announced destination hash directly (no derivation — the
-    announce *is* the node hash).
+    The rfed daemon is an external process (dacar ships only the client); a
+    v3 node announces **one** ``rfed.link`` destination per node (its
+    ``app_data`` is ``[name, stamp_cost, protocol version 3, backup]``). A
+    ``dacar.node`` announce is a *different* thing — it is a dacar peer
+    advertising its own signing identity (the announce invariant, §11.2.4),
+    not an rfed transport node. Discovery therefore filters for ``rfed.link``
+    announces, not ``dacar.node``, and returns the announced destination hash
+    directly (no derivation — the announce *is* the node hash).
 
     Args:
         rns: A booted Reticulum instance.
         timeout: Timeout in milliseconds (default: 30000).
 
     Returns:
-        The ``rfed.node`` destination hash (16 bytes) of the discovered node.
+        The ``rfed.link`` destination hash (16 bytes) of the discovered node.
 
     Raises:
-        CliError: If no ``rfed.node`` announce is received within the timeout.
+        CliError: If no ``rfed.link`` announce is received within the timeout.
         RuntimeError: If RNS transport is not available.
 
     Example:
         >>> rns = boot(config_dir)
-        >>> node_hash = discover_rfed_node(rns)  # wait for an rfed.node announce
+        >>> node_hash = discover_rfed_node(rns)  # wait for an rfed.link announce
     """
     from threading import Event
     from dacar.cli.commands import CliError
@@ -310,15 +311,16 @@ def discover_rfed_node(
         *args,
         **kwargs,
     ) -> None:
-        # Only consider rfed.node announces: the destination hash must match
-        # what an "rfed.node" SINGLE destination under this identity would be
-        # (nameHash = SHA-256("rfed.node")[:10]; destHash =
-        # SHA-256(nameHash ‖ identityHash)[:16]). The rfed node announces
-        # rfed.node + the rfed.channel.* services under one identity; only the
-        # rfed.node hash is the canonical node identifier.
-        expected = RNS.Destination.hash(announced_identity, "rfed", "node")
+        # Only consider rfed.link announces: the destination hash must match
+        # what an "rfed.link" SINGLE destination under this identity would be
+        # (nameHash = SHA-256("rfed.link")[:10]; destHash =
+        # SHA-256(nameHash ‖ identityHash)[:16]). A v3 node announces one
+        # rfed.link destination per node; only that hash is the canonical
+        # node identifier (a v1 node's rfed.node / rfed.channel.*
+        # destinations have different names and cannot serve a v3 session).
+        expected = RNS.Destination.hash(announced_identity, "rfed", "link")
         if bytes(destination_hash) != bytes(expected):
-            return  # not an rfed.node announce
+            return  # not an rfed.link announce
         if box["hash"] is None:
             box["hash"] = bytes(destination_hash)
             found.set()
@@ -326,7 +328,7 @@ def discover_rfed_node(
     transport.add_announce_handler(on_announce)
     try:
         # RNS dispatches announce callbacks on a daemon thread; Event.wait
-        # returns True as soon as one rfed.node announce arrives, or False on
+        # returns True as soon as one rfed.link announce arrives, or False on
         # timeout — no signal.alrm (which is main-thread-only and broken in
         # nested CLI contexts).
         found.wait(timeout_s)
@@ -336,7 +338,7 @@ def discover_rfed_node(
 
     if box["hash"] is None:
         raise CliError(
-            f"no rfed.node announce received within {timeout}ms "
+            f"no rfed.link announce received within {timeout}ms "
             "(ensure an rfed node is reachable and announcing)",
         )
     return box["hash"]

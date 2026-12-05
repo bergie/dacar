@@ -1542,27 +1542,31 @@ def run_publish_many(
     so tests inject doubles without booting RNS. The ``cmd_*`` wrappers handle
     RNS boot + announce + real client creation.
 
-    Subscribes **once** then publishes each Delta as its own compact inner-
-    format message (one §5.3 Operation per envelope, §11.1.1) — RNS is a
-    singleton that cannot be re-booted, and re-subscribing per Delta would be
-    wasteful. Returns a per-Delta list of transport-acceptance flags
-    (fire-and-forget: transport acceptance ≠ node storage; see
-    :meth:`RFedClient.send_publish`). The caller records accepted deltas in
-    the sent box and removes them from the outbox (work doc #11).
+    Connects **once** (RFed v3 session: link §3.1 + hello §3.2 + raw subscribe
+    §4.1) then publishes each Delta as its own compact inner-format post (one
+    §5.3 Operation per envelope, §11.1.1) — RNS is a singleton that cannot be
+    re-booted, and re-connecting per Delta would be wasteful. A refused
+    session or post raises :class:`rfed.client.RFedRefused` (wrapped as
+    :class:`CliError` — a failed session is loud). Returns a per-Delta list of
+    transport-acceptance flags (fire-and-forget: transport acceptance ≠ node
+    storage). The caller records accepted deltas in the sent box and removes
+    them from the outbox (work doc #11).
     """
     from dacar.transport.rfed_sync import RfedDeltaSync
+    from rfed.client import RFedRefused
+
     sync = RfedDeltaSync(client=client, topic=topic)
-    result = sync.subscribe(node_hash)
-    if getattr(result, "ok", True) is False:
+    try:
+        sync.connect(node_hash)
+        accepted = [sync.publish(payload) for payload in payloads]
+    except RFedRefused as exc:
         raise CliError(
-            f"rfed subscribe to {_short(node_hash, full=False)} failed; "
-            "the node rejected the subscription (signature/channel mismatch) "
-            "or returned no response — the topic will not sync with peers"
-        )
-    # Per-Delta transport acceptance (fire-and-forget: transport acceptance ≠
-    # node storage; see :meth:`RFedClient.send_publish`). The caller records
-    # accepted deltas in the sent box / removes them from the outbox (doc #11).
-    return [sync.publish(payload, node_hash) for payload in payloads]
+            f"rfed session to {_short(node_hash, full=False)} failed: {exc} — "
+            "the topic will not sync with peers"
+        ) from exc
+    finally:
+        sync.close()
+    return accepted
 
 
 def run_publish(
@@ -1593,12 +1597,16 @@ def run_sync(
     """Pull pending Deltas from the rfed channel and apply via verify-on-ingest.
 
     Testable core: takes an explicit ``client`` and ``receiver`` so tests inject
-    doubles. Routes every blob through :meth:`DeltaReceiver.apply_payload`
-    (§11.2.4) — never through the unauthenticated ``StateVector.merge`` path.
-    Persists the CRDT if any Delta was applied. Returns the count applied.
+    doubles. Opens the RFed v3 session (connect → hello → raw subscribe),
+    drains the queued posts, and ends the session. Routes every post through
+    :meth:`DeltaReceiver.apply_payload` (§11.2.4) — never through the
+    unauthenticated ``StateVector.merge`` path. A refused session raises
+    :class:`CliError` (loud, not silent). Persists the CRDT if any Delta was
+    applied. Returns the count applied.
     """
     from dacar.transport.rfed_sync import RfedDeltaSync
     from dacar.delta import DeltaReceiver as DR
+    from rfed.client import RFedRefused
 
     # If verbose, wrap the receiver to log rejections
     if verbose:
@@ -1612,14 +1620,16 @@ def run_sync(
         receiver = LoggingReceiver(receiver._state, receiver._resolver)
 
     sync = RfedDeltaSync(receiver=receiver, client=client, topic=topic)
-    result = sync.subscribe(node_hash)
-    if getattr(result, "ok", True) is False:
+    try:
+        sync.connect(node_hash)
+        applied = sync.pull()
+    except RFedRefused as exc:
         raise CliError(
-            f"rfed subscribe to {_short(node_hash, full=False)} failed; "
-            "the node rejected the subscription (signature/channel mismatch) "
-            "or returned no response — the topic will not sync with peers"
-        )
-    applied = sync.pull(node_hash)
+            f"rfed session to {_short(node_hash, full=False)} failed: {exc} — "
+            "the topic will not sync with peers"
+        ) from exc
+    finally:
+        sync.close()
     if applied > 0:
         store.save_state(state)
     return applied

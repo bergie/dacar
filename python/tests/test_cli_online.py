@@ -26,9 +26,9 @@ from dacar import Action, DeltaReceiver, Engine, Keyring, Operation, StateVector
 from dacar.hlc import pack, physical_now_ms
 from dacar.naming import RFED_TOPIC
 from dacar.namespace import HASH_SIZE, NamespaceHasher, SALT_SIZE
-from dacar.transport.rfed_compact import wrap_dacar_delta
+from rfed.blob import wrap_raw_channel_message
 from rfed.channel import derive_channel
-from rfed.client import PullItem, PullPage, SubscribeResult
+from rfed.client import PullPage, RFedRefused
 from dacar.transport.rns_identity import RnsIdentityResolver
 
 from dacar.cli.commands import run_publish, run_sync, _resolve_rfed_node, _resolve_topic
@@ -56,78 +56,87 @@ def _remember(identity: RNS.Identity) -> None:
 
 
 class _FakeRFedClient:
-    """A minimal RFedClient double — records publishes, replays pull.
+    """A minimal RFed v3 client double — one hello-gated link session,
+    channel-name-only calls, deliveries via ``on_message``.
 
-    Mirrors the application-specific inner-format surface the real
-    :class:`RFedClient` exposes (§11.1): ``channel``/``stamp_cost``/
-    ``send_publish``/``listen_raw``.
+    Mirrors the surface :class:`RfedDeltaSync` relies on (the same surface the
+    real :class:`rfed.client.RFedClient` exposes, §3–§4). ``publish_raw``
+    wraps the raw payload exactly like the real client (RTID prelude +
+    EC-encrypt to the channel) and stores the post, the way a node would —
+    so the two-node round trips exercise the genuine wrap→unwrap path.
     """
 
     def __init__(self, identity=None):
         self.identity = identity if identity is not None else RNS.Identity()
-        self.sent = []  # list of (node_hash, rfed_payload)
+        self.published = []  # list of (channel_name, raw payload) as handed to publish_raw
+        self.stored = []  # inner_blobs the "node" holds after each publish
+        self.connected_node = None
+        self.hello_done = False
         self.subscribed = None
-        self.deferred = []
-        self.delivery_hash = b"\x09" * 16
+        self.deferred = []  # list of inner_blob posts pull() returns
+        self.closed = 0
         self._channels = {}
 
-    def channel(self, name):
+    def _channel_identity(self, name):
         if name not in self._channels:
-            ident, chash = derive_channel(name)
-            self._channels[name] = {
-                "identity": ident, "channel_hash": chash, "delivery_hash": b"\x00" * 16,
-            }
+            self._channels[name] = derive_channel(name)[0]
         return self._channels[name]
 
-    def stamp_cost(self, name):
-        return None
+    def connect(self, node_hash):
+        self.connected_node = bytes(node_hash)
 
-    def subscribe(self, node_hash, channel_name, **_kw):
-        self.subscribed = (node_hash, channel_name)
-        return SubscribeResult(ok=True, stamp_cost=None)
+    def hello(self):
+        self.hello_done = True
+        return object()  # the §3.2 six-list; the adapter ignores its contents
 
-    def unsubscribe(self, node_hash, channel_name, **_kw):
-        return SubscribeResult(ok=True)
-
-    def send_publish(self, node_hash, rfed_payload):
-        self.sent.append((node_hash, bytes(rfed_payload)))
+    def subscribe_raw(self, channel_name, wake=False):
+        if not self.hello_done:
+            raise RFedRefused("no_hello", request="/channel/subscribe")
+        self.subscribed = (self.connected_node, channel_name)
         return True
 
-    def listen_raw(self, on_fanout):
-        return self.delivery_hash
+    def unsubscribe(self, channel_name):
+        return True
 
-    def pull(self, node_hash, channel_name, **_kw):
-        items = self.deferred[:]
+    def publish_raw(self, channel_name, payload):
+        if not self.hello_done:
+            raise RFedRefused("no_hello", request="/channel/publish")
+        payload = bytes(payload)
+        self.published.append((channel_name, payload))
+        wrapped = wrap_raw_channel_message(
+            channel_identity=self._channel_identity(channel_name),
+            sender_identity=self.identity,
+            payload=payload,
+        )
+        self.stored.append(wrapped.inner_blob)
+        return True
+
+    def pull(self, channel_name):
+        if not self.hello_done:
+            raise RFedRefused("no_hello", request="/channel/pull")
+        posts = self.deferred[:]
         self.deferred = []
-        return PullPage(items=items, more_pending=False)
+        return PullPage(posts=posts, more=False)
+
+    def close(self):
+        self.closed += 1
+        self.hello_done = False
 
 
-def _wrap_delta(delta: bytes, identity: RNS.Identity) -> PullItem:
-    """Wrap a Delta payload as a real rfed channel blob (Dacar compact format).
+def _wrap_delta(delta: bytes, identity: RNS.Identity) -> bytes:
+    """Wrap a Delta payload as a real rfed channel post (Dacar compact format).
 
-    Mirrors what a rfed federation node stores after a publish: the
-    ``inner_blob`` (EC-encrypted to the derived channel) that ``pull`` later
-    returns. Used to seed a fake client's deferred queue for B-side sync.
+    Mirrors what a rfed v3 node stores after a publish: the ``inner_blob``
+    (EC-encrypted to the derived channel) that ``pull`` later returns. Used
+    to seed a fake client's deferred queue for B-side sync.
     """
     channel_identity, _channel_hash = derive_channel(RFED_TOPIC)
-    wrapped = wrap_dacar_delta(
+    wrapped = wrap_raw_channel_message(
         channel_identity=channel_identity,
         sender_identity=identity,
-        delta=delta,
+        payload=delta,
     )
-    return PullItem(channel_hash=wrapped.channel_hash, blob=wrapped.inner_blob)
-
-
-def _defer_from_published(rfed_payload: bytes) -> PullItem:
-    """Split a published ``rfed_payload`` into the deferred-queue form B pulls.
-
-    A publish sends ``channel_hash(16) ‖ inner_blob``; ``pull`` returns
-    ``PullItem(channel_hash, inner_blob)``. This bridges A's ``run_publish``
-    output into B's ``run_sync`` input in the two-node round-trip tests, just
-    as a real rfed federation node would relay a stored blob.
-    """
-    rfed_payload = bytes(rfed_payload)
-    return PullItem(channel_hash=rfed_payload[:16], blob=rfed_payload[16:])
+    return wrapped.inner_blob
 
 
 def _signed_delta(issuer_hash: bytes, signer: RNS.Identity,
@@ -244,9 +253,11 @@ class RunPublishTest(unittest.TestCase):
         run_publish(identity, delta, NODE, RFED_TOPIC, client)
 
         self.assertEqual(client.subscribed, (NODE, RFED_TOPIC))
-        self.assertEqual(len(client.sent), 1)
-        node_hash, _rfed_payload = client.sent[0]
-        self.assertEqual(node_hash, NODE)
+        self.assertEqual(len(client.published), 1)
+        channel_name, published = client.published[0]
+        self.assertEqual(channel_name, RFED_TOPIC)
+        # The raw Delta is published verbatim; the client wraps it.
+        self.assertEqual(published, delta)
 
     def test_uses_custom_topic(self):
         identity = RNS.Identity()
@@ -264,12 +275,11 @@ class RunPublishTest(unittest.TestCase):
         ``[false, null]`` response was swallowed and the operation continued.
         """
         from dacar.cli.commands import CliError
-        from rfed.client import SubscribeResult
+        from rfed.client import RFedRefused
 
         class _FailingClient(_FakeRFedClient):
-            def subscribe(self, node_hash, channel_name, **_kw):
-                super().subscribe(node_hash, channel_name, **_kw)
-                return SubscribeResult(ok=False)
+            def subscribe_raw(self, channel_name, wake=False):
+                raise RFedRefused("not_allowed", request="/channel/subscribe")
 
         identity = RNS.Identity()
         client = _FailingClient(identity=identity)
@@ -277,8 +287,9 @@ class RunPublishTest(unittest.TestCase):
         with self.assertRaises(CliError) as ctx:
             run_publish(identity, delta, NODE, RFED_TOPIC, client)
         self.assertIn("subscribe", str(ctx.exception))
+        self.assertIn("refused", str(ctx.exception))
         # Publish never happened — the failed subscribe short-circuits.
-        self.assertEqual(client.sent, [])
+        self.assertEqual(client.published, [])
 
 
 # ---------------------------------------------------------------------------
@@ -371,12 +382,11 @@ class RunSyncTest(unittest.TestCase):
         fatal to the sync's purpose.
         """
         from dacar.cli.commands import CliError
-        from rfed.client import SubscribeResult
+        from rfed.client import RFedRefused
 
         class _FailingClient(_FakeRFedClient):
-            def subscribe(self, node_hash, channel_name, **_kw):
-                super().subscribe(node_hash, channel_name, **_kw)
-                return SubscribeResult(ok=False)
+            def subscribe_raw(self, channel_name, wake=False):
+                raise RFedRefused("not_allowed", request="/channel/subscribe")
 
         config, state, resolver = self._config_state_resolver(RNS.Identity().hash)
         rx = DeltaReceiver(state, resolver)
@@ -384,8 +394,7 @@ class RunSyncTest(unittest.TestCase):
         with self.assertRaises(CliError) as ctx:
             run_sync(self.store, state, NODE, RFED_TOPIC, client, rx)
         self.assertIn("subscribe", str(ctx.exception))
-        # Pull never happened — the failed subscribe short-circuits.
-        self.assertEqual(client.deferred, client.deferred)  # unchanged
+        self.assertIn("refused", str(ctx.exception))
 
     def test_forged_delta_dropped(self):
         """A Delta signed by a different key is dropped; state unchanged."""
@@ -453,11 +462,12 @@ class TwoNodeRoundTripTest(unittest.TestCase):
     """A publishes, B syncs: the full push→pull→apply→check path through the
     real adapter code on both sides.
 
-    The rfed federation node is simulated by bridging A's ``run_publish``
-    output (the ``rfed_payload`` a real ``RFedClient.send_publish`` would send)
-    into B's ``run_sync`` input (the ``inner_blob`` a real ``pull`` returns).
-    This exercises the genuine publish→wrap→pull→unwrap→verify-on-ingest path
-    end-to-end, just without a live rfed binary in between.
+    The rfed v3 node is simulated by bridging A's ``run_publish`` output (the
+    post the fake client wrapped and stored, exactly what a real
+    ``RFedClient.publish_raw`` produces and a node keeps) into B's ``run_sync``
+    input (the ``inner_blob`` posts a real ``pull`` returns). This exercises
+    the genuine publish→wrap→pull→unwrap→verify-on-ingest path end-to-end,
+    just without a live rfed binary in between.
     """
 
     @classmethod
@@ -496,17 +506,16 @@ class TwoNodeRoundTripTest(unittest.TestCase):
         _remember(a_identity)  # B intercepts A's announce
         self._trust(a_identity.hash)
 
-        # A signs + publishes (run_publish records the rfed_payload).
+        # A signs + publishes (the fake wraps + stores the post, node-style).
         delta = _signed_delta(a_identity.hash, a_identity)
         client_a = _FakeRFedClient(identity=a_identity)
         run_publish(a_identity, delta, NODE, RFED_TOPIC, client_a)
-        self.assertEqual(len(client_a.sent), 1)
-        published_payload = client_a.sent[0][1]
+        self.assertEqual(len(client_a.stored), 1)
 
-        # Bridge: the rfed node stores the wrapped blob; B pulls it.
+        # Bridge: the rfed node holds the wrapped post; B pulls it.
         config, state, rx = self._b_receiver()
         client_b = _FakeRFedClient()
-        client_b.deferred.append(_defer_from_published(published_payload))
+        client_b.deferred.append(client_a.stored[0])
 
         applied = run_sync(self.b_store, state, NODE, RFED_TOPIC, client_b, rx)
         self.assertEqual(applied, 1)
@@ -522,11 +531,11 @@ class TwoNodeRoundTripTest(unittest.TestCase):
 
         # Phase 1: A grants, B syncs → ALLOW.
         grant_delta = _signed_delta(a_identity.hash, a_identity, hlc_ms=0)
-        client_a1 = _FakeRFedClient()
+        client_a1 = _FakeRFedClient(identity=a_identity)
         run_publish(a_identity, grant_delta, NODE, RFED_TOPIC, client_a1)
         config, state, rx = self._b_receiver()
         client_b1 = _FakeRFedClient()
-        client_b1.deferred.append(_defer_from_published(client_a1.sent[0][1]))
+        client_b1.deferred.append(client_a1.stored[0])
         run_sync(self.b_store, state, NODE, RFED_TOPIC, client_b1, rx)
         engine = Engine(config, state)
         self.assertTrue(engine.evaluate("sensor:wind", "read", GRANTEE))
@@ -535,13 +544,13 @@ class TwoNodeRoundTripTest(unittest.TestCase):
         revoke_delta = _signed_delta(
             a_identity.hash, a_identity, action=Action.REVOKE, hlc_ms=10_000,
         )
-        client_a2 = _FakeRFedClient()
+        client_a2 = _FakeRFedClient(identity=a_identity)
         run_publish(a_identity, revoke_delta, NODE, RFED_TOPIC, client_a2)
         config2 = self.b_store.load_config()
         state2 = self.b_store.load_state(config2)  # reload grant on top
         rx2 = DeltaReceiver(state2, RnsIdentityResolver(fallback=self.b_store.keyring_for_verify()))
         client_b2 = _FakeRFedClient()
-        client_b2.deferred.append(_defer_from_published(client_a2.sent[0][1]))
+        client_b2.deferred.append(client_a2.stored[0])
         applied = run_sync(self.b_store, state2, NODE, RFED_TOPIC, client_b2, rx2)
         self.assertEqual(applied, 1)
 
@@ -563,12 +572,12 @@ class TwoNodeRoundTripTest(unittest.TestCase):
         op = Operation(tuple=tup, action=Action.GRANT, hlc=pack(physical_now_ms(), 0))
         forged = op.sign(Ed25519PrivateKey.generate()).to_payload()
 
-        client_a = _FakeRFedClient()
+        client_a = _FakeRFedClient(identity=a_identity)
         run_publish(a_identity, forged, NODE, RFED_TOPIC, client_a)
 
         config, state, rx = self._b_receiver()
         client_b = _FakeRFedClient()
-        client_b.deferred.append(_defer_from_published(client_a.sent[0][1]))
+        client_b.deferred.append(client_a.stored[0])
         applied = run_sync(self.b_store, state, NODE, RFED_TOPIC, client_b, rx)
         self.assertEqual(applied, 0)
         self.assertEqual(len(state), 0)

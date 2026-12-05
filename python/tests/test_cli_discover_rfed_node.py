@@ -1,10 +1,10 @@
 """Smoketests for :func:`dacar.cli.rns.discover_rfed_node` (work doc #6/#7).
 
-``dacar sync --discover`` listens for an ``rfed.node`` announce on the live
+``dacar sync --discover`` listens for an ``rfed.link`` announce on the live
 transport and returns that announce's destination hash — the rfed node's
 canonical identifier. The rfed daemon (an external process; dacar ships only
-the client) announces ``rfed.node`` + the ``rfed.channel.*`` services under one
-identity; a ``dacar.node`` announce is a *different* thing (a dacar peer's
+the client) announces one ``rfed.link`` destination per node (RFed v3 §2);
+a ``dacar.node`` announce is a *different* thing (a dacar peer's
 signing identity, §11.2.4) and must NOT satisfy rfed-node discovery.
 
 These tests pin that contract against a fake transport that dispatches real
@@ -72,8 +72,8 @@ class DiscoverRfedNodeTest(unittest.TestCase):
 
     @staticmethod
     def _rfed_node_hash(identity: RNS.Identity) -> bytes:
-        """A real rfed.node destination hash under ``identity``."""
-        return RNS.Destination.hash(identity, "rfed", "node")
+        """A real rfed.link destination hash under ``identity``."""
+        return RNS.Destination.hash(identity, "rfed", "link")
 
     def _run_and_fire(self, rns, fires):
         """Start discover_rfed_node on a thread, fire announces, return result."""
@@ -109,7 +109,7 @@ class DiscoverRfedNodeTest(unittest.TestCase):
     def test_ignores_rfed_channel_and_dacar_node_announces(self) -> None:
         rns = _fake_rns()
         node_identity = RNS.Identity()
-        # rfed.channel.publish shares the identity but is not rfed.node…
+        # rfed.channel.publish shares the identity but is not rfed.link…
         channel_hash = RNS.Destination.hash(node_identity, "rfed", "channel", "publish")
         # …and a dacar.node announce under a different identity entirely.
         dacar_identity = RNS.Identity()
@@ -126,12 +126,12 @@ class DiscoverRfedNodeTest(unittest.TestCase):
         self.assertNotIn("error", box)
         self.assertEqual(bytes(box["hash"]), bytes(rfed_node_hash))
 
-    def test_raises_on_timeout_when_no_rfed_node_announces(self) -> None:
+    def test_raises_on_timeout_when_no_rfed_link_announces(self) -> None:
         rns = _fake_rns()
         with self.assertRaises(CliError) as cm:
             discover_rfed_node(rns, timeout=300)
         msg = str(cm.exception)
-        self.assertIn("no rfed.node announce received within 300ms", msg)
+        self.assertIn("no rfed.link announce received within 300ms", msg)
         self.assertIn("rfed node is reachable and announcing", msg)
 
     def test_removes_handler_after_returning(self) -> None:
