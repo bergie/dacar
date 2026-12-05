@@ -5,6 +5,16 @@ All notable changes to Dacar will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed (JavaScript)
+
+- Upgraded the `@reticulum/*` stack from `^0.10.0` to `^0.11.0` and ported the §11.1 transport to the **RFed v3** device protocol (reticulum-js 0.11 ported `@reticulum/rfed` to the RFed standard v3 and removed the v1 wire surface). `RfedDeltaSync` now holds one hello-gated link session per node: `connect(nodeHash)` opens the link to the node's `rfed.link` destination (§3.1), sends the hello (§3.2) and subscribes the Dacar channel in raw mode (§4.1); `publish`/`pull`/`unsubscribe` take the channel only (the node hash is fixed by the session), live fanout arrives via the client's `onMessage` callback (replacing the v1 `listen()`/`rfed.delivery` inbox), and `close()` ends the session. Publish throws on a node refusal instead of returning a per-call flag object — a failed session is loud. The compact §11.1.1 inner format is unchanged: v3 posts are opaque bytes to the node (RFed §4.2), so the RTID-prelude payload rides v3 nodes unmodified. `runPublishMany`/`runSync` request a transport path to `rfed.link` (the v1 per-service `rfed.channel.*` destinations no longer exist) and `dacar --discover` now resolves on `rfed.link` announces instead of `rfed.node`. Test-injected client doubles were ported to the v3 surface, and the test stamp opt-out (`test/_rns-stamps.js`) now also disables the RNS 1.6.2 default flips reticulum-js 0.11 adopts (link-request stamping, always-stamp link requests, the announce timebase throttle). The Python mirror (`python/dacar/transport/rfed_sync.py`) still runs on the v1 `rfed` 0.1.2 client — a v3 Python client against the jrl290/RFed node is a separate change.
+
+### Documentation
+
+- SPEC §11 now enumerates the full transport family (§11.1 RFed broadcast, §11.2 targeted LXMF, §11.3 optical Paper Messages, §11.4 the RRCP spool) and states the shared verify-on-ingest invariant. README names the RRCP spool carrier alongside RFed/LXMF/QR and lists the `dacar spool publish`/`spool ingest` verbs in the quick-start sync step.
+
 ## [1.8.1] - 2026-12-05
 
 ### Fixed (JavaScript)
