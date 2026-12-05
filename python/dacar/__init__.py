@@ -109,5 +109,5 @@ __all__ = [
     "Verdict",
 ]
 
-__version__ = "1.8.1"
+__version__ = "1.9.0"
 __spec_version__ = "1.0-RC7"
