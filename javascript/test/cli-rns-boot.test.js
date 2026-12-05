@@ -17,7 +17,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { getLogLevel, LogLevel, Reticulum, toHex } from "@reticulum/core";
-import { FileStorageAdapter } from "@reticulum/node";
+import { stampWorkerRunning } from "@reticulum/node";
+import { generateStamp, getStamper } from "@reticulum/core/src/utils/stamper.js";
+import { nodeStamper } from "@reticulum/node";
 import { bootRns, attachInterface } from "../src/cli/rns_boot.js";
 import { rmSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -142,6 +144,21 @@ describe("bootRns / attachInterface — connect + default-attach contract", () =
       autoFactory: () => auto,
     });
     assert.equal(label, "AutoInterface (shared instance unavailable)");
+  });
+
+  it("bootRns installs the fast stamp engine (RNS 1.6.2 announce PoW off the event loop)", async () => {
+    // The 1.6.x defaults mine a one-shot announce stamp at DESTINATION_VALUE
+    // 25.0 on first emission — minutes inline on the WebCrypto engine. bootRns
+    // must install @reticulum/node's worker-thread engine so the CLI's first
+    // announce stays off the event loop and is persisted per destination.
+    await bootRns(tmpConfigDir(), "shared", {
+      sharedFactory: async () => connectedShared("shared"),
+    });
+    assert.equal(getStamper(), nodeStamper, "the node stamp engine must be installed");
+    // The engine routes a real stamp through the worker (lazy spawn).
+    const [stamp] = await generateStamp(new Uint8Array(32).fill(1), 1, { expandRounds: 0 });
+    assert.ok(stamp && stamp.length > 0);
+    assert.equal(stampWorkerRunning(), true);
   });
 });
 

@@ -14,6 +14,13 @@
  * Node-only (imports `@reticulum/node` interfaces); kept out of the
  * browser-portable `session.js`/`store.js` (see `test/cli-purity.test.js`).
  * The Node-only CLI bin (`dacar.js`) composes this with the portable helpers.
+ *
+ * Also installs `@reticulum/node`'s fast stamp engine on boot: with the RNS
+ * 1.6.2 stamp defaults the first announce of a destination mines a one-shot
+ * PoW stamp at value 25.0 — minutes of *inline* WebCrypto hashing that would
+ * freeze the CLI. The node engine mines in a worker thread (measured ~10 s
+ * at the production target, off the event loop; cheap test targets are
+ * milliseconds).
  */
 
 import { Reticulum, setLogLevel, toHex } from "@reticulum/core";
@@ -22,7 +29,34 @@ import {
   FileStorageAdapter,
   LocalClientInterface,
   TCPClientInterface,
+  useNodeStamper,
 } from "@reticulum/node";
+
+/** Whether the fast stamp engine has been installed this process. */
+let stamperInstalled = false;
+
+/**
+ * Install `@reticulum/node`'s fast stamp engine (RNS 1.6.2 announce PoW).
+ *
+ * With the 1.6.x stamp defaults, the first announce of a destination mines a
+ * one-shot stamp at `DESTINATION_VALUE` 25.0 (~2²⁵ SHA-256 trials) — on the
+ * WebCrypto default engine that runs *inline* for minutes and blocks the
+ * event loop, freezing the CLI mid-announce. The node engine runs the search
+ * in a worker thread with `node:crypto` primitives (~300× faster per trial),
+ * so announce emission stays off the event loop (~10 s at the production
+ * target, milliseconds at reduced targets), and the 0.10.2 destination stamp
+ * store persists it per destination ("slow first boot, free after"). Wire
+ * format is byte-identical.
+ *
+ * Idempotent; called by {@link bootRns} before the `Reticulum` is
+ * constructed so every announce (own destinations and path responses)
+ * mines on the fast engine.
+ */
+function installStamper() {
+  if (stamperInstalled) return;
+  stamperInstalled = true;
+  useNodeStamper();
+}
 
 /**
  * Boot a `Reticulum` with a connected, default-attached mesh interface.
@@ -51,6 +85,7 @@ import {
  *   with one connected default interface.
  */
 export async function bootRns(configDir, iface, opts = {}) {
+  installStamper();
   if (opts.verbose) setLogLevel("DEBUG");
   const rns = new Reticulum({
     storageAdapter: new FileStorageAdapter(configDir),
