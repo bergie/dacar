@@ -13,6 +13,10 @@
       "types": "./types/src/transport/index.d.ts",
       "default": "./src/transport/index.js"
     },
+    "./transport/spoolSync": {
+      "types": "./types/src/transport/spoolSync.d.ts",
+      "default": "./src/transport/spoolSync.js"
+    },
     "./cli/session": "./src/cli/session.js",
     "./cli/store": "./src/cli/store.js",
     "./package.json": "./package.json",

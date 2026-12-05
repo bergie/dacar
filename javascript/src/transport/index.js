@@ -54,24 +54,3 @@ export {
 
 export { RfedDeltaSync } from "./rfedSync.js";
 
-export {
-  GRADE_GRANT,
-  GRADE_REVOCATION,
-  MIN_TTL_SECONDS,
-  SPOOL_DIRECTORIES,
-  TRANSPORT_CAP_OBJECT,
-  TRANSPORT_CAP_RELATION,
-  EnvelopeError,
-  SpoolError,
-  enqueueJob,
-  ensureSpool,
-  gradeForPayloads,
-  ingestFromSpool,
-  mintTransportCap,
-  parseEnvelope,
-  publishToSpool,
-  removeRxJob,
-  rxJobs,
-  serializeEnvelope,
-  transportDestinationHash,
-} from "./spoolSync.js";

@@ -7,9 +7,9 @@
     "./transport": "./src/transport/index.js"
   },
   "imports": {
-    "@reticulum/core": "jsr:@reticulum/core@^0.9.3",
-    "@reticulum/lxmf": "jsr:@reticulum/lxmf@^0.9.3",
-    "@reticulum/rfed": "jsr:@reticulum/rfed@^0.9.3"
+    "@reticulum/core": "npm:@reticulum/core@^0.10.0",
+    "@reticulum/lxmf": "npm:@reticulum/lxmf@^0.10.0",
+    "@reticulum/rfed": "npm:@reticulum/rfed@^0.10.0"
   },
   "exclude": [
     "scripts/",

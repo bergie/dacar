@@ -97,13 +97,40 @@ const IDENTITY_PQ_RECORD = "identity_pq"; // §13.13
  */
 
 /**
+ * The storage-backend KV contract `DacarStore` requires — dacar's own
+ * declaration of the `@reticulum/core` `StorageAdapter` shape (work doc #6).
+ *
+ * Declared locally rather than imported so the JSR-published types resolve
+ * it without reaching into the dependency's internal `@typedef` (which its
+ * published entrypoint does not re-export — the TS2694 that failed the
+ * 1.8.0 JSR publish). Backends: `MemoryStorageAdapter` (tests/ephemeral),
+ * `@reticulum/node`'s `FileStorageAdapter` (CLI, Python-compatible loose-file
+ * store layout), user-supplied browser adapters.
+ *
+ * @typedef {Object} StorageAdapter
+ * @property {() => Promise<Uint8Array|null>} loadKey Loads the local
+ *   Identity's private-key blob (64-byte Python-compatible format), or null
+ *   when absent.
+ * @property {(bytes: Uint8Array) => Promise<void>} saveKey Persists the local
+ *   Identity's private-key blob.
+ * @property {(namespace: string, key: string) => Promise<Uint8Array|null>} get
+ *   Reads one record, or null when absent.
+ * @property {(namespace: string, key: string, value: Uint8Array) => Promise<void>} set
+ *   Writes (overwrites) one record.
+ * @property {(namespace: string, key: string) => Promise<void>} delete
+ *   Removes one record. No-op when the record is absent.
+ * @property {(namespace: string) => Promise<string[]>} keys Lists the record
+ *   keys present in a namespace.
+ */
+
+/**
  * A dacar node store backed by a `StorageAdapter`. Each CLI invocation builds a
  * store, loads what it needs, mutates in memory, and writes back — the
  * offline-first, daemon-free model.
  */
 export class DacarStore {
   /**
-   * @param {import("@reticulum/core").StorageAdapter} adapter
+   * @param {StorageAdapter} adapter
    * @param {Object} [opts]
    * @param {Uint8Array | string} [opts.identityBytes] Private-key bytes (64-byte
    *   Python-compatible format, or legacy 128-byte priv+pub) overriding the
@@ -123,7 +150,7 @@ export class DacarStore {
    * `state.msgpack`, `clock.msgpack`, `ledger.msgpack`, `aliases` (with the
    * `self` alias). `identities.msgpack` / `outbox.msgpack` / `sent.msgpack`
    * are NOT pre-written (Python creates them lazily on first save).
-   * @param {import("@reticulum/core").StorageAdapter} adapter
+   * @param {StorageAdapter} adapter
    * @param {Object} [opts]
    * @param {Uint8Array} [opts.salt] 32-byte Privacy Salt (default: random).
    * @param {number} [opts.horizonDays]
