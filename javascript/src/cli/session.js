@@ -23,15 +23,16 @@ import { APP_NAME } from "../naming.js";
 import { RfedDeltaSync } from "../transport/rfedSync.js";
 
 /**
- * rfed service destination names (SPEC §2), all sharing the node identity.
- * Mirrors Python's ``rfed.constants`` and ``@reticulum/core``'s internal
- * ``client.js`` constants. Used to compute per-destination hashes so dacar can
- * request transport paths to the *specific* rfed service a link targets
- * (a path to ``rfed.node`` does not establish a route to ``rfed.channel.*``).
+ * The rfed node's link destination name (RFed v3 §2, reticulum-js 0.11
+ * `@reticulum/rfed`). A v3 node announces **one** `rfed.link` destination per
+ * node and serves every device request (hello, subscribe, publish, pull)
+ * over the one hello-gated link session (§3) — the v1 per-service
+ * destinations (`rfed.channel.*`, `rfed.node`) are gone. Used to compute the
+ * destination hash so dacar can request a transport path to the destination
+ * the client's `connect()` will link to (a path to another destination under
+ * the same identity does not establish a route to `rfed.link`).
  */
-const RFED_SUBSCRIBE_DEST = "rfed.channel.subscribe";
-const RFED_PULL_DEST = "rfed.channel.pull";
-const RFED_PUBLISH_DEST = "rfed.channel.publish";
+const RFED_LINK_DEST = "rfed.link";
 
 /**
  * Announce the node's identity on the `dacar.node` destination (§11.2.4).
@@ -71,14 +72,15 @@ export const DEFAULT_NODE_DISCOVERY_TIMEOUT = 15_000;
  * Recall a node's identity, proactively requesting its path if unknown.
  *
  * When `--node <hash>` (or `--discover`) resolves to an rfed destination whose
- * announce isn't in the recall store yet, `RFedClient.subscribe` can't open a
+ * announce isn't in the recall store yet, `RFedClient.connect` can't open a
  * link and fails with `rfed node identity unknown for <hash>; wait for its
  * announce`. Rather than fail immediately, this sends a `path?` request for
  * the destination and waits for the node's path-response announce to populate
  * the recall store (or `timeout` elapses), then returns the identity.
  *
  * The rfed node announces every `rfed.*` destination under one shared
- * identity, so a path request for any of them is answered with an announce
+ * identity (v3: the single `rfed.link`; v1 heritage names remain answered for
+ * old-device compat), so a path request for any of them is answered with an announce
  * that makes that identity recallable by destination hash.
  *
  * Implemented over `transport.recallOrSolicitIdentity` (reticulum-js 0.9.3),
@@ -128,26 +130,26 @@ export const DEFAULT_PATH_TIMEOUT = 15_000;
  * Ensure a transport path to a specific rfed service destination before the
  * client links to it.
  *
- * `@reticulum/core`'s `RFedClient` opens a `Link` via `Destination.createLink()`,
- * which sends a `LINKREQUEST` addressed to the *derived* channel destination
- * (e.g. `rfed.channel.subscribe`). The JS `Link` does not proactively request a
- * path before the first attempt — and a `LINKREQUEST` to a destination with no
- * known route is silently dropped by multi-hop peers (Transport "branch 5"),
- * so the link times out with no recourse. This mirrors rngit's
- * `RNS.Transport.await_path` and the LXMF router's `_requestAndAwaitPath`:
- * compute the derived destination hash, send a `path?` request for it, and wait
- * for the node's path-response announce to populate the path table before the
- * client links.
+ * `@reticulum/rfed`'s v3 `RFedClient.connect()` opens a `Link` via
+ * `Destination.createLink()` addressed to the node's `rfed.link` destination
+ * (RFed v3 §3.1). The JS `Link` does not proactively request a path before the
+ * first attempt — and a `LINKREQUEST` to a destination with no known route is
+ * silently dropped by multi-hop peers (Transport "branch 5"), so the link
+ * times out with no recourse. This mirrors rngit's `RNS.Transport.await_path`
+ * and the LXMF router's `_requestAndAwaitPath`: compute the `rfed.link`
+ * destination hash, send a `path?` request for it, and wait for the node's
+ * path-response announce to populate the path table before the client links.
  *
- * A path to `rfed.node` does **not** establish a route to `rfed.channel.*` (RNS
- * path entries are per-destination-hash), so the *specific* service destination
- * a link targets must be requested. The node identity must already be
+ * A path to another destination under the node's identity (e.g. its v1
+ * `rfed.node`) does **not** establish a route to `rfed.link` (RNS path entries
+ * are per-destination-hash), so the *link destination itself* must be
+ * requested. The node identity must already be
  * recallable (call {@link ensureNodeIdentity} first). No-op when a path is
  * already known, or when the transport lacks the path API (mock/test
  * transports). Throws if none is found within `timeout`.
  * @param {import("@reticulum/core").Reticulum} rns A booted Reticulum.
  * @param {Uint8Array} nodeHash An `rfed.*` destination hash of the node.
- * @param {string} destName The rfed service name (e.g. `rfed.channel.subscribe`).
+ * @param {string} destName The rfed destination name (e.g. `rfed.link`).
  * @param {Object} [opts]
  * @param {number} [opts.timeout=15000] Max wait in milliseconds.
  * @param {number} [opts.pollInterval=100] Poll interval in milliseconds.
@@ -194,9 +196,10 @@ export async function ensureRfedPath(
  * fake) so tests inject doubles without booting RNS. The `cmd_*` wrappers
  * handle RNS boot + announce + real client creation.
  *
- * Subscribes **once** then publishes each Delta as its own compact inner-format
- * message (one §5.3 Operation per envelope, §11.1.1) — RNS is a singleton that
- * cannot be re-booted, and re-subscribing per Delta would be wasteful. Returns
+ * Connects **once** (v3 session: link + hello + raw subscribe, §3–§4) then
+ * publishes each Delta as its own compact inner-format message (one §5.3
+ * Operation per envelope, §11.1.1) — RNS is a singleton that cannot be
+ * re-booted, and re-connecting per Delta would be wasteful. Returns
  * a per-Delta list of transport-acceptance flags (fire-and-forget: transport
  * acceptance ≠ node storage). The caller records accepted deltas in the sent
  * box / removes them from the outbox (work doc #11).
@@ -206,32 +209,27 @@ export async function ensureRfedPath(
  * @param {string} [opts.topic] RFed channel name (default `dacar.policy.v1`).
  * @param {import("../transport/rfedSync.js").RFedClientLike} opts.client
  * @param {import("@reticulum/core").Reticulum} [opts.rns] A booted
- *   Reticulum. When given, transport paths to the rfed `subscribe` +
- *   `publish` destinations are requested before the client links (rngit
- *   `await_path` pattern); omitted in tests that inject a fake client.
+ *   Reticulum. When given, a transport path to the node's `rfed.link`
+ *   destination is requested before the client links (rngit `await_path`
+ *   pattern); omitted in tests that inject a fake client.
  * @returns {Promise<boolean[]>}
  */
 export async function runPublishMany({ deltaPayloads, nodeHash, topic, client, rns = null }) {
   const sync = new RfedDeltaSync({ client, topic, rns });
   if (rns) {
-    await ensureRfedPath(rns, nodeHash, RFED_SUBSCRIBE_DEST);
-    await ensureRfedPath(rns, nodeHash, RFED_PUBLISH_DEST);
+    await ensureRfedPath(rns, nodeHash, RFED_LINK_DEST);
   }
-  const result = await sync.subscribe(nodeHash);
-  if (result?.ok === false) {
-    throw new Error(
-      `rfed subscribe to ${toHex(nodeHash)} failed; the node rejected the ` +
-        "subscription (signature/channel mismatch) or returned no response — " +
-        "the topic will not sync with peers",
-    );
-  }
+  // v3 session: link (§3.1) + hello (§3.2) + raw subscribe (§4.1). Any
+  // refusal throws — a failed session must not be mistaken for a synced one.
+  await sync.connect(nodeHash);
   // Per-Delta transport acceptance (fire-and-forget: transport acceptance ≠
   // node storage). The caller records accepted deltas in the sent box /
   // removes them from the outbox (doc #11).
   const accepted = [];
   for (const payload of deltaPayloads) {
-    accepted.push(await sync.publish(payload, nodeHash));
+    accepted.push(await sync.publish(payload));
   }
+  await sync.close();
   return accepted;
 }
 
@@ -247,9 +245,9 @@ export async function runPublishMany({ deltaPayloads, nodeHash, topic, client, r
  * @param {string} [opts.topic] RFed channel name (default `dacar.policy.v1`).
  * @param {import("../transport/rfedSync.js").RFedClientLike} opts.client
  * @param {import("@reticulum/core").Reticulum} [opts.rns] A booted
- *   Reticulum. When given, transport paths to the rfed `subscribe` +
- *   `publish` destinations are requested before the client links (rngit
- *   `await_path` pattern); omitted in tests that inject a fake client.
+ *   Reticulum. When given, a transport path to the node's `rfed.link`
+ *   destination is requested before the client links (rngit `await_path`
+ *   pattern); omitted in tests that inject a fake client.
  * @returns {Promise<boolean>}
  */
 export async function runPublish({ deltaPayload, nodeHash, topic, client, rns = null }) {
@@ -276,26 +274,22 @@ export async function runPublish({ deltaPayload, nodeHash, topic, client, rns = 
  * @param {import("../transport/rfedSync.js").RFedClientLike} opts.client
  * @param {import("../delta.js").DeltaReceiver} opts.receiver
  * @param {import("@reticulum/core").Reticulum} [opts.rns] A booted
- *   Reticulum. When given, transport paths to the rfed `subscribe` + `pull`
- *   destinations are requested before the client links (rngit `await_path`
+ *   Reticulum. When given, a transport path to the node's `rfed.link`
+ *   destination is requested before the client links (rngit `await_path`
  *   pattern); omitted in tests that inject a fake client.
  * @returns {Promise<number>}
  */
 export async function runSync({ nodeHash, topic, client, receiver, rns = null }) {
   const sync = new RfedDeltaSync({ receiver, client, topic, rns });
   if (rns) {
-    await ensureRfedPath(rns, nodeHash, RFED_SUBSCRIBE_DEST);
-    await ensureRfedPath(rns, nodeHash, RFED_PULL_DEST);
+    await ensureRfedPath(rns, nodeHash, RFED_LINK_DEST);
   }
-  const result = await sync.subscribe(nodeHash);
-  if (result?.ok === false) {
-    throw new Error(
-      `rfed subscribe to ${toHex(nodeHash)} failed; the node rejected the ` +
-        "subscription (signature/channel mismatch) or returned no response — " +
-        "the topic will not sync with peers",
-    );
-  }
-  return sync.pull(nodeHash);
+  // v3 session: link (§3.1) + hello (§3.2) + raw subscribe (§4.1). Any
+  // refusal throws — a failed session must not be mistaken for a synced one.
+  await sync.connect(nodeHash);
+  const applied = await sync.pull();
+  await sync.close();
+  return applied;
 }
 
 /**
@@ -350,10 +344,10 @@ export async function registerAnnounceHandler({ rns, keyring, onSave }) {
  * ``nameHash = SHA-256(name)[:10]``; ``destHash = SHA-256(nameHash ‖
  * identityHash)[:16]`` — matching ``@reticulum/core``'s
  * ``Destination._computeHashes``. Generalised from {@link _dacarNodeHash} so any
- * rfed service destination (``rfed.channel.subscribe`` etc.) hash can be derived
+ * rfed destination (``rfed.link`` etc.) hash can be derived
  * to request a transport path to it.
  * @param {import("@reticulum/core").Identity} identity
- * @param {string} name The full dotted destination name (e.g. ``rfed.node``).
+ * @param {string} name The full dotted destination name (e.g. ``rfed.link``).
  * @returns {Promise<Uint8Array>}
  */
 async function _singleDestinationHash(identity, name) {
@@ -379,40 +373,41 @@ async function _dacarNodeHash(identity) {
 }
 
 /**
- * Autodiscover an rfed node from its `rfed.node` announce.
+ * Autodiscover an rfed node from its `rfed.link` announce (RFed v3 §2).
  *
- * Listens for a validated `rfed.node` announce on the live transport and
+ * Listens for a validated `rfed.link` announce on the live transport and
  * resolves with that announce's `destinationHash` — the rfed node's canonical
- * identifier (the same hash `--node <hash>` accepts and `RFedClient` recalls
- * to open a link).
+ * identifier (the same hash `--node <hash>` accepts and `RFedClient.connect()`
+ * links to).
  *
- * The rfed daemon is an external process (dacar ships only the client); it
- * announces `rfed.node` and the `rfed.channel.*` service destinations under
- * one shared identity. A `dacar.node` announce is a *different* thing — it is
- * a dacar peer advertising its own signing identity (the announce invariant,
- * §11.2.4), not an rfed transport node. Discovery therefore filters for
- * `rfed.node` announces (by `nameHash`), not `dacar.node`, and returns the
- * announced destination hash directly (no derivation — the announce *is* the
- * node hash).
+ * The rfed daemon is an external process (dacar ships only the client); a v3
+ * node announces **one** `rfed.link` destination per node (its app_data is
+ * `[name, cost, protocol version 3, backup]`, §2). A `dacar.node` announce is
+ * a *different* thing — it is a dacar peer advertising its own signing
+ * identity (the announce invariant, §11.2.4), not an rfed transport node.
+ * Discovery therefore filters for `rfed.link` announces (by `nameHash`), not
+ * `dacar.node`, and returns the announced destination hash directly (no
+ * derivation — the announce *is* the node hash).
  *
  * @param {Object} opts
  * @param {import("@reticulum/core").Reticulum} opts.rns A booted Reticulum.
  * @param {number} [opts.timeout=30000] Timeout in milliseconds.
- * @returns {Promise<Uint8Array>} The `rfed.node` destination hash of the
+ * @returns {Promise<Uint8Array>} The `rfed.link` destination hash of the
  *   discovered node.
- * @throws {CliError} If no `rfed.node` announce is received within the timeout.
+ * @throws {CliError} If no `rfed.link` announce is received within the timeout.
  */
 export async function discoverRfedNode({ rns, timeout = 30000 }) {
   if (!rns?.transport?.addEventListener) {
     throw new CliError("RNS transport not available for discovery");
   }
   const encoder = new TextEncoder();
-  // nameHash = SHA-256("rfed.node")[:10] — matches `@reticulum/core`'s
+  // nameHash = SHA-256("rfed.link")[:10] — matches `@reticulum/core`'s
   // Destination._computeHashes. The announce event carries this as
-  // `detail.nameHash`; filtering on it selects only `rfed.node` announces
-  // (the rfed.channel.* services share the identity but have different names).
+  // `detail.nameHash`; filtering on it selects only `rfed.link` announces
+  // (a v1 node's `rfed.node` / `rfed.channel.*` destinations have different
+  // names and cannot serve a v3 session).
   const expectedNameHash = new Uint8Array(
-    (await crypto.subtle.digest("SHA-256", encoder.encode("rfed.node"))).slice(0, 10),
+    (await crypto.subtle.digest("SHA-256", encoder.encode("rfed.link"))).slice(0, 10),
   );
 
   return new Promise((resolve, reject) => {
@@ -421,7 +416,7 @@ export async function discoverRfedNode({ rns, timeout = 30000 }) {
     const onAnnounce = (event) => {
       const detail = event.detail;
       if (!detail?.nameHash) return;
-      // Only resolve on rfed.node announces.
+      // Only resolve on rfed.link announces.
       if (toHex(detail.nameHash) !== toHex(expectedNameHash)) return;
       if (settled) return;
       settled = true;
@@ -438,7 +433,7 @@ export async function discoverRfedNode({ rns, timeout = 30000 }) {
       rns.transport.removeEventListener("announce", onAnnounce);
       reject(
         new CliError(
-          `no rfed.node announce received within ${timeout}ms ` +
+          `no rfed.link announce received within ${timeout}ms ` +
             "(ensure an rfed node is reachable and announcing)",
         ),
       );

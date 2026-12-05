@@ -10,20 +10,21 @@
  * delivery — **never** through the unauthenticated `StateVector.merge()` path.
  * A forged or stale Delta is simply dropped before it can mutate state.
  *
- * `RfedDeltaSync` wraps a `@reticulum/rfed` `RFedClient`. A Delta travels in
- * Dacar's **compact inner format** (§11.1.1): the raw §5.3 payload is placed
- * straight after the RTID source-identity prelude and EC-encrypted to the
- * derived channel identity — no LXMF envelope, which would only duplicate the
- * Delta's own destination/source/signature/timestamp and push a typical
- * 170-byte Delta past the 500-byte RNS MTU. On receipt the channel is the feed
- * discriminator (every message on it is a Dacar Delta), and the recovered Delta
- * bytes are fed to `DeltaReceiver`.
+ * `RfedDeltaSync` wraps a `@reticulum/rfed` `RFedClient` (RFed standard **v3**,
+ * reticulum-js 0.11). The device holds **one link** to the node's `rfed.link`
+ * destination (§3): `connect()` opens it and identifies, `hello()` gates the
+ * session, then subscribe/publish/pull ride the held link (§4). A Delta
+ * travels in Dacar's **compact inner format** (§11.1.1): the raw §5.3 payload
+ * is placed straight after the RTID source-identity prelude and EC-encrypted
+ * to the derived channel identity — no LXMF envelope, which would only
+ * duplicate the Delta's own destination/source/signature/timestamp. On receipt
+ * the channel is the feed discriminator (every post on it is a Dacar Delta),
+ * and the recovered Delta bytes are fed to `DeltaReceiver`. The wire protocol
+ * is identical for raw and LXMF posts — the node knows a channel as a 16-byte
+ * hash and nothing more (RFed §4.2); only this client's local decode differs.
  *
- * The compact format is built on `@reticulum/rfed`'s raw RFed primitives —
- * `subscribeRaw` / `publishRaw` / `unwrapRawChannelMessage` — which carry an
- * arbitrary self-authenticating payload in place of the LXMF tail. The Delta's
- * own Ed25519 signature (§5.3 field [7]) is the authenticity check at
- * verify-on-ingest; the prelude's `sender_identity_pub` only identifies the
+ * The Delta's own Ed25519 signature (§5.3 field [7]) is the authenticity check
+ * at verify-on-ingest; the prelude's `sender_identity_pub` only identifies the
  * transport sender.
  *
  * §11.2 targeted delivery and §11.3 air-gapped/optical transport still use full
@@ -40,9 +41,11 @@
  * ```js
  * const client = new RFedClient({ identity, rns });
  * const sync = new RfedDeltaSync({ receiver: new DeltaReceiver(state, resolver), client });
- * await sync.subscribe(nodeHash);   // subscribeRaw: cache stamp cost + mark raw
- * await sync.listen();              // receive live fanout Deltas (kind: "raw")
- * await sync.publish(deltaPayload, nodeHash);
+ * await sync.connect(nodeHash);     // link (§3.1) + hello (§3.2) + subscribeRaw (§4.1)
+ * await sync.listen();              // receive live fanout Deltas via client.onMessage
+ * await sync.publish(deltaPayload); // fire-and-forget §4.2 post (stamps at the announced cost)
+ * await sync.pull();                // drain queued posts (§4.4)
+ * await sync.close();               // end the session (§3.6 semantics on the link)
  * ```
  */
 /* @ts-self-types="../../types/src/transport/rfedSync.d.ts" */
@@ -56,28 +59,42 @@ import { RFED_TOPIC } from "../naming.js";
 import { BudgetExhausted } from "../delta.js";
 
 /**
- * The minimal `RFedClient` surface this adapter relies on. The real client from
- * `@reticulum/rfed` satisfies it; tests inject a fake. The raw-publish API
- * (`subscribeRaw` / `publishRaw`) carries a self-authenticating payload in the
- * RTID prelude instead of an LXMF envelope (§11.1.1).
+ * The minimal `RFedClient` surface this adapter relies on — the RFed v3 device
+ * side (reticulum-js 0.11 `@reticulum/rfed`). The real client satisfies it;
+ * tests inject a fake. One hello-gated link session per client (§3); calls
+ * take the channel name only (the node hash is fixed by `connect`).
  *
  * @typedef {Object} RFedClientLike
- * @property {(nodeHash: Uint8Array, channelName: string) => Promise<{ ok: boolean, stampCost: number | null }>} subscribeRaw
- *   Subscribes and marks the channel raw so fanout is decoded via
+ * @property {(nodeHash: Uint8Array) => Promise<void>} connect
+ *   Opens the link to the node's `rfed.link` (§3.1): LINKREQUEST, proof,
+ *   identify. Does not send the hello.
+ * @property {(opts?: { active?: boolean, since?: number | null }) => Promise<unknown>} hello
+ *   Sends the hello (§3.2); nothing else may be sent until it is answered.
+ * @property {(channelName: string, wake?: boolean) => Promise<boolean>} subscribeRaw
+ *   Subscribes and marks the channel raw so deliveries decode via
  *   `unwrapRawChannelMessage` (not the LXMF path).
- * @property {(nodeHash: Uint8Array, channelName: string) => Promise<{ ok: boolean }>} [unsubscribe]
- * @property {(nodeHash: Uint8Array, channelName: string, payload: Uint8Array) => Promise<void>} publishRaw
- *   Fire-and-forget SEND of a raw application payload (wrapped in the RTID
- *   prelude + EC-encrypted to the channel identity by the client).
- * @property {(nodeHash: Uint8Array, channelName: string) => Promise<{ items: Array<{ channelHash: Uint8Array, blob: Uint8Array }>, morePending: boolean }>} pull
- * @property {(onMessage: (decoded: RfedDecodedRaw) => void) => Promise<Uint8Array>} listen
- *   Delivers a decoded fanout object; channels subscribed via `subscribeRaw`
- *   carry `kind: "raw"` with a `payload` field (the unwrapped application
- *   bytes). The client performs the EC-decrypt + RTID-prelude unwrap.
+ * @property {(channelName: string) => Promise<boolean>} [unsubscribe]
+ * @property {(channelName: string, payload: Uint8Array, opts?: { stamp?: Uint8Array | null }) => Promise<boolean>} publishRaw
+ *   Publishes a raw application payload as a §4.2 post (wrapped in the RTID
+ *   prelude + EC-encrypted to the channel identity by the client). Throws on
+ *   a node refusal; `true` on acceptance.
+ * @property {(channelName: string) => Promise<{ posts: Uint8Array[], more: boolean }>} pull
+ *   One page of this device's queued posts (§4.4); repeat while `more`.
+ * @property {((decoded: RfedDecodedRaw) => void) | null} onMessage
+ *   Settable callback; the client invokes it for each decoded delivery.
+ *   Channels subscribed via `subscribeRaw` carry `kind: "raw"` with a
+ *   `payload` field (the unwrapped application bytes). The client performs
+ *   the EC-decrypt + RTID-prelude unwrap.
+ * @property {() => number | null} [stampCost]
+ *   The node's announced §4.2 post cost (from its `rfed.link` announce
+ *   app_data), or `null` when none heard / the node asks none.
+ * @property {() => Promise<void>} close
+ *   Closes the link (§3.6 semantics: a registration with nothing in it ends
+ *   at the node).
  */
 
 /**
- * The shape of the decoded fanout callback argument from `RFedClient.listen` for
+ * The shape of the decoded delivery callback argument from `RFedClient` for
  * a raw channel. Only `kind` and `payload` are consumed here.
  *
  * @typedef {Object} RfedDecodedRaw
@@ -119,6 +136,8 @@ export class RfedDeltaSync {
     this._rns = rns;
     /** @type {string} */
     this._topic = topic;
+    /** @type {Uint8Array | null} The connected node's `rfed.link` hash. */
+    this._nodeHash = null;
   }
 
   /** @returns {string} The configured RFed channel name. */
@@ -126,53 +145,77 @@ export class RfedDeltaSync {
     return this._topic;
   }
 
-  /**
-   * Subscribes to the channel on a node (raw mode) and caches its advertised
-   * stamp cost. Call at least once per session and after any publish seems
-   * dropped.
-   *
-   * Uses `subscribeRaw` so incoming fanout is decoded via
-   * `unwrapRawChannelMessage` (the Dacar compact inner format), not the LXMF
-   * path. The wire protocol is identical to `subscribe` — the node never
-   * inspects the `inner_blob` — only this client's local decode changes.
-   * @param {Uint8Array} nodeHash Any `rfed.*` destination hash of the node.
-   * @returns {Promise<{ ok: boolean, stampCost: number | null }>}
-   */
-  async subscribe(nodeHash) {
-    return this._client.subscribeRaw(nodeHash, this._topic);
+  /** @returns {boolean} Whether the adapter holds a connected node session. */
+  get connected() {
+    return this._nodeHash !== null;
   }
 
   /**
-   * Removes the subscription.
-   * @param {Uint8Array} nodeHash
-   * @returns {Promise<{ ok: boolean }>}
+   * The node's announced §4.2 post cost (best-effort, from the `rfed.link`
+   * announce app_data), or `null` when unknown / the node asks none.
+   * @returns {number | null}
    */
-  async unsubscribe(nodeHash) {
+  stampCost() {
+    return this._client.stampCost?.() ?? null;
+  }
+
+  /**
+   * Opens the v3 session to a node: link (§3.1), hello (§3.2), and a raw-mode
+   * subscription of the Dacar channel (§4.1). Call at least once per session
+   * and again after the link drops (the client resets on link close; a
+   * dropped subscription ends with the registration, §10).
+   *
+   * Uses `subscribeRaw` so incoming deliveries decode via
+   * `unwrapRawChannelMessage` (the Dacar compact inner format), not the LXMF
+   * path. Throws on any refusal — a failed session must not be mistaken for
+   * a synced one.
+   * @param {Uint8Array} nodeHash The node's `rfed.link` destination hash.
+   * @returns {Promise<unknown>} The hello answer (§3.2 six-list; unused here
+   *   beyond success, surfaced for callers that want the node's state).
+   */
+  async connect(nodeHash) {
+    if (!(nodeHash instanceof Uint8Array)) {
+      throw new TypeError("nodeHash must be a Uint8Array");
+    }
+    await this._client.connect(nodeHash);
+    const answer = await this._client.hello();
+    await this._client.subscribeRaw(this._topic);
+    this._nodeHash = new Uint8Array(nodeHash);
+    return answer;
+  }
+
+  /**
+   * Removes the Dacar subscription (the session itself stays).
+   * @returns {Promise<boolean>}
+   */
+  async unsubscribe() {
     if (!this._client.unsubscribe) {
       throw new Error("RFedClient has no unsubscribe");
     }
-    return this._client.unsubscribe(nodeHash, this._topic);
+    return this._client.unsubscribe(this._topic);
   }
 
   /**
-   * Publishes a Delta to the channel (fire-and-forget, §11.1).
+   * Publishes a Delta to the channel (§4.2 post, fire-and-forget delivery).
    *
-   * The client wraps the raw Delta in the RTID prelude + EC-encrypts it to the
-   * channel identity (`publishRaw` → `wrapRawChannelMessage`) and sends it as a
-   * fire-and-forget DATA packet. Call {@link subscribe} first so the channel's
-   * stamp cost is cached; an unstamped publish may be silently dropped by a
-   * cost-enforcing node. Returns `true` if the transport accepted the outbound
-   * packet (no throw) — transport acceptance ≠ node storage (fire-and-forget).
+   * The client wraps the raw Delta in the RTID prelude + EC-encrypts it to
+   * the channel identity (`publishRaw` → `wrapRawChannelMessage`) and sends
+   * it as one §4.2 publish on the held link, stamped at the node's announced
+   * cost when it asks one. Throws when no session is connected or the node
+   * refuses the post (e.g. `stamp_invalid` — re-`connect` to pick up a newer
+   * announced cost). Returns `true` on acceptance — acceptance ≠ fanout
+   * reachability (store-and-forward semantics, §8).
    * @param {Uint8Array} deltaPayload
-   * @param {Uint8Array} nodeHash
    * @returns {Promise<boolean>}
    */
-  async publish(deltaPayload, nodeHash) {
+  async publish(deltaPayload) {
     if (!(deltaPayload instanceof Uint8Array)) {
       throw new TypeError("deltaPayload must be a Uint8Array");
     }
-    await this._client.publishRaw(nodeHash, this._topic, new Uint8Array(deltaPayload));
-    return true; // fire-and-forget: no throw ⇒ transport accepted the packet
+    if (!this._nodeHash) {
+      throw new Error("RfedDeltaSync.publish requires connect(nodeHash) first");
+    }
+    return this._client.publishRaw(this._topic, new Uint8Array(deltaPayload));
   }
 
   /**
@@ -180,33 +223,33 @@ export class RfedDeltaSync {
    * verify-on-ingest (§11.1, §11.2).
    *
    * Because the channel was subscribed via `subscribeRaw`, the client decodes
-   * each fanout delivery with `unwrapRawChannelMessage` and the callback
+   * each §3.4 link push with `unwrapRawChannelMessage` and the callback
    * receives `{ kind: "raw", payload }`. The `payload` is the carried §5.3
    * Delta, fed to `DeltaReceiver.applyPayload()`, which authenticates it by
    * signature and swallows any malformed/forged payload so a bad message can
    * never crash the transport or mutate state.
-   * @returns {Promise<Uint8Array>} The local `rfed.delivery` destination hash.
+   * @returns {Promise<void>}
    */
   async listen() {
     if (!this._receiver) {
       throw new Error("RfedDeltaSync.listen requires a receiver");
     }
     const receiver = this._receiver;
-    return this._client.listen(async (decoded) => {
+    this._client.onMessage = async (decoded) => {
       if (decoded?.kind !== "raw") return; // not a raw channel payload
 
       await this._rememberSender(decoded);
 
-      // RFedClient.invoke does not await the callback; run applyPayload without
-      // leaving an unhandled rejection (it swallows malformed payloads itself).
-      // §7.4: a budget-exhausted rejection is a DEFER, not a drop — the rfed
-      // node retains the message in its deferred queue for the next pull.
+      // The client does not await the callback; run applyPayload without
+      // leaving an unhandled rejection (it swallows malformed payloads
+      // itself). §7.4: a budget-exhausted rejection is a DEFER, not a drop —
+      // the rfed node keeps the post queued for the next pull.
       Promise.resolve(receiver.applyPayload(decoded.payload)).catch((error) => {
         if (error instanceof BudgetExhausted) {
           console.warn(`dacar: ${error.message} — fanout delta deferred (recover via pull, §7.4)`);
         }
       });
-    });
+    };
   }
 
   /**
@@ -223,6 +266,7 @@ export class RfedDeltaSync {
    */
   async _rememberSender(decoded) {
     if (!this._rns?.transport?.rememberIdentity) return;
+    if (!decoded?.senderIdentity) return;
     try {
       // Extract issuer_hash (field [0]) from the delta to map identity.
       const decodedDelta = MsgPack.decode(decoded.payload);
@@ -243,37 +287,31 @@ export class RfedDeltaSync {
   }
 
   /**
-   * Drains the node's deferred queue (offline catch-up) and routes each blob
-   * through verify-on-ingest (§11.1).
+   * Drains the node's queued posts for the channel (offline catch-up, §4.4)
+   * and routes each through verify-on-ingest (§11.1).
    *
-   * Each blob is the EC-encrypted `inner_blob` (the node serves it verbatim, as
-   * stored); it is EC-decrypted with the derived channel identity and the
-   * recovered Dacar Delta (`unwrapRawChannelMessage`) is applied. Foreign/
-   * undecryptable blobs are dropped, not fatal. Repeats until the node reports
-   * no more pending pages. Returns the count of Deltas newly applied to the
-   * CRDT.
-   *
-   * > **Assumption:** the node serves each deferred entry's `blob` as the rfed
-   * > `inner_blob` (the EC-encrypted channel message), matching the fanout
-   * > payload's inner half. Verify against a live rfed node on first deploy.
-   *
-   * @param {Uint8Array} nodeHash
+   * Each queued post is the EC-encrypted `inner_blob` (the node serves it
+   * verbatim, as stored — posts are opaque to the node); it is EC-decrypted
+   * with the derived channel identity and the recovered Dacar Delta
+   * (`unwrapRawChannelMessage`) is applied. Foreign/undecryptable posts are
+   * dropped, not fatal. Repeats until the node reports no more pending pages.
+   * Returns the count of Deltas newly applied to the CRDT.
    * @returns {Promise<number>}
    */
-  async pull(nodeHash) {
+  async pull() {
     if (!this._receiver) {
       throw new Error("RfedDeltaSync.pull requires a receiver");
     }
     const { identity: channelIdentity } = await deriveChannel(this._topic);
     const receiver = this._receiver;
     let applied = 0;
-    let morePending = true;
-    while (morePending) {
-      const page = await this._client.pull(nodeHash, this._topic);
-      for (const item of page.items) {
+    let more = true;
+    while (more) {
+      const page = await this._client.pull(this._topic);
+      for (const post of page.posts) {
         try {
           const decoded = await unwrapRawChannelMessage({
-            innerBlob: item.blob,
+            innerBlob: post,
             channelIdentity,
           });
 
@@ -285,16 +323,26 @@ export class RfedDeltaSync {
         } catch (error) {
           if (error instanceof BudgetExhausted) {
             // §7.4 node-level budget exhausted: DEFER — stop the drain and
-            // leave the remaining pages pending on the rfed node for the
+            // leave the remaining posts queued on the rfed node for the
             // next sync (never silently drop, §7.4).
             console.warn(`dacar: ${error.message} — deferring remaining queued Deltas to the next sync`);
             return applied;
           }
-          // a foreign/undecryptable blob is dropped, never fatal
+          // a foreign/undecryptable post is dropped, never fatal
         }
       }
-      morePending = !!page.morePending;
+      more = !!page.more;
     }
     return applied;
+  }
+
+  /**
+   * Closes the session: drops the link (the client's §3.6 semantics — a
+   * registration with nothing in it ends at the node). Idempotent.
+   * @returns {Promise<void>}
+   */
+  async close() {
+    this._nodeHash = null;
+    if (this._client.close) await this._client.close();
   }
 }

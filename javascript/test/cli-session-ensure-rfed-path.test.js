@@ -1,9 +1,9 @@
 /**
  * Smoketests for `ensureRfedPath` (path-request-before-link, §7.1/§7.2.4).
  *
- * `@reticulum/core`'s `RFedClient` opens a `Link` via `Destination.createLink()`,
- * which sends a `LINKREQUEST` addressed to the *derived* channel destination
- * (e.g. `rfed.channel.subscribe`). The JS `Link` does not proactively request a
+ * `@reticulum/rfed`'s v3 `RFedClient.connect()` opens a `Link` via
+ * `Destination.createLink()` addressed to the node's `rfed.link` destination
+ * (RFed v3 §3.1). The JS `Link` does not proactively request a
  * path before the first attempt — a `LINKREQUEST` to a destination with no
  * known route is silently dropped by multi-hop peers (Transport "branch 5"), so
  * the link times out. `ensureRfedPath` mirrors rngit's `await_path` and the LXMF
@@ -26,7 +26,7 @@ import { disableStamps } from "./_rns-stamps.js";
 disableStamps();
 
 const NODE_HASH = Uint8Array.from({ length: 16 }, (_, i) => i + 1);
-const DEST_NAME = "rfed.channel.subscribe";
+const DEST_NAME = "rfed.link";
 
 /** A minimal Reticulum whose transport recall/path API we can stub. */
 function fakeRns({ hasPath = () => false, identity = null } = {}) {
@@ -51,11 +51,11 @@ describe("ensureRfedPath (rngit await_path pattern)", () => {
     assert.equal(requested, 0); // no path request — already known
   });
 
-  it("computes a real rfed.channel.* hash (matches Destination._computeHashes)", async () => {
+  it("computes a real rfed.link hash (matches Destination._computeHashes)", async () => {
     const identity = await Identity.generate();
     const rns = fakeRns({ hasPath: () => true, identity });
     const destHash = await ensureRfedPath(rns, NODE_HASH, DEST_NAME);
-      // nameHash = SHA-256("rfed.channel.subscribe")[:10]
+      // nameHash = SHA-256("rfed.link")[:10]
       // destHash = SHA-256(nameHash || identityHash)[:16]
       const enc = new TextEncoder();
       const nameHash = new Uint8Array(
