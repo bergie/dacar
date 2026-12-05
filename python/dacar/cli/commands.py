@@ -870,6 +870,130 @@ def cmd_paper_import(args) -> int:
     return EXIT_OK
 
 
+def cmd_spool_publish(args) -> int:
+    """``dacar spool publish`` — enqueue §11.4 ``cmd=lxm`` jobs into a spool.
+
+    The payloads ride the §11.3 packing (one batch envelope per paper
+    message under the paper MDU), so what lands in the spool's ``tx/`` is
+    exactly the paper-export artifact wrapped in an RRCP envelope. Grade
+    routing follows RRCP §9.3 (any REVOKE → ``0``, grants → ``G``) and the
+    envelope ``ttl`` defaults to the §9 intake-horizon floor (RRCP §9.3:
+    ``ttl`` ≥ the receivers' ``H``). The envelope ``cap`` is minted from
+    this store's own identity — a GRANT on ``rrcp:cmd:lxm`` / ``execute``
+    over the store's salt — unless ``--cap`` overrides it.
+    """
+    from dacar.cli.rns import boot
+    from dacar.transport.spool_sync import (
+        MIN_TTL_SECONDS,
+        SpoolError,
+        grade_for_payloads,
+        mint_transport_cap,
+        publish_to_spool,
+        transport_destination_hash,
+    )
+
+    store = Store(args.store, identity_override=args.identity)
+    store.ensure()
+    aliases = store.load_aliases()
+    identity = store.load_identity()
+    if identity is None:
+        raise CliError("no signing identity (run `dacar init` or `dacar identity new`)")
+    config = store.load_config()
+
+    payloads = _paper_source_payloads(args, store)
+
+    # peer addressing: an identity FILE works offline; a hash/alias needs
+    # the RNS announce store (boot required for the recall — and for the
+    # paper packing's destination encryption either way)
+    from dacar.cli.lxmf import lxmf_out_destination
+
+    destination = None
+    if args.peer_identity:
+        import RNS
+
+        peer_identity = RNS.Identity.from_file(args.peer_identity)
+        if peer_identity is None or peer_identity.get_public_key() is None:
+            raise CliError(f"cannot load peer RNS identity file: {args.peer_identity}")
+        peer_hash = peer_identity.hash
+        destination = RNS.Destination(
+            peer_identity, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery"
+        )
+    elif args.peer:
+        peer_hash = resolve_identity(args.peer, aliases)
+    else:
+        raise CliError("a peer (identity hash/alias, or --peer-identity file) is required")
+
+    boot(_resolve_rns_config_dir(args))
+    if destination is None:
+        try:
+            destination = lxmf_out_destination(peer_hash)
+        except ValueError as exc:
+            raise CliError(str(exc)) from exc
+
+    clock = store.load_clock()
+    cap = args.cap
+    if cap is None:
+        cap = mint_transport_cap(identity, config.primary_salt, clock=clock)
+    store.save_clock(clock)
+
+    try:
+        queued = publish_to_spool(
+            args.spool_dir,
+            payloads,
+            peer_hash,
+            identity,
+            config.primary_salt,
+            cap=cap,
+            ttl=args.ttl,
+            destination=destination,
+        )
+    except SpoolError as exc:
+        raise CliError(f"spool publish: {exc}") from exc
+    grade = grade_for_payloads(payloads)
+    _err(
+        f"✔ queued {len(queued)} cmd=lxm job(s) in {args.spool_dir}/tx "
+        f"(grade {grade}, ttl {args.ttl or MIN_TTL_SECONDS}s)"
+    )
+    _err(f"  dst     : {transport_destination_hash(peer_hash).hex()} (rrcp.transport)")
+    # durability (work doc #11): the envelope is atomically in tx/ — move
+    # the source deltas outbox → sent box, so a wiped spool is recoverable
+    # via --sent
+    _record_publish(store, payloads, [True] * len(payloads), record_to_sent=True)
+    return EXIT_OK
+
+
+def cmd_spool_ingest(args) -> int:
+    """``dacar spool ingest`` — apply ``cmd=lxm`` jobs from the spool ``rx/``.
+
+    Each sealed payload rides the §11.2.4 ingest path (the bound LXMRouter
+    decrypts and dispatches by title; ``DeltaReceiver`` enforces
+    verify-on-ingest per element). Consumed ``cmd=lxm`` jobs are removed
+    from ``rx/``; other commands belong to the RRCP dispatcher and stay.
+    """
+    from dacar.transport.spool_sync import SpoolError, ingest_from_spool
+
+    store = Store(args.store, identity_override=args.identity)
+    store.ensure()
+    identity = store.load_identity()
+    if identity is None:
+        raise CliError("no signing identity (run `dacar init` or `dacar identity new`)")
+
+    try:
+        processed, applied, unsealed = ingest_from_spool(
+            args.spool_dir, identity, store, rns_config=_resolve_rns_config_dir(args)
+        )
+    except SpoolError as exc:
+        raise CliError(f"spool ingest: {exc}") from exc
+    if processed == 0:
+        _err(f"(no cmd=lxm jobs in {args.spool_dir}/rx)")
+    else:
+        _err(
+            f"✔ ingested {applied} delta(s) from {unsealed}/{processed} "
+            f"spool job(s) in {args.spool_dir}/rx"
+        )
+    return EXIT_OK
+
+
 def cmd_apply(args) -> int:
     store = Store(args.store, identity_override=args.identity)
     store.ensure()

@@ -289,6 +289,49 @@ def build_parser() -> argparse.ArgumentParser:
     _add_global_flags(pi)
     pi.set_defaults(func=_cmd_paper_import)
 
+    # -- spool (§11.4, the RRCP spool carrier) --------------------------------
+    spool = sub.add_parser(
+        "spool",
+        help="publish/ingest policy deltas over an RRCP spool (§11.4)",
+    )
+    spool_sub = spool.add_subparsers(dest="spool_command", metavar="<subcommand>", required=True)
+    ps = spool_sub.add_parser(
+        "publish",
+        help="pack Delta(s) as sealed paper messages and enqueue cmd=lxm jobs "
+             "into the spool tx/ (§11.4)",
+    )
+    ps.add_argument("spool_dir", help="RRCP spool directory root (created when missing)")
+    ps.add_argument("peer", nargs="?", default=None,
+                    help="peer identity hash or alias (RNS-recalled; needs an announce)")
+    ps.add_argument("--peer-identity", default=None,
+                    help="peer RNS identity file (offline addressing; skips the recall)")
+    ps.add_argument("--payload", default=None,
+                    help="explicit Delta payload (hex string or file path) instead of a store source")
+    ps.add_argument("--outbox", action="store_true",
+                    help="publish every outbox Delta (not just the newest)")
+    ps.add_argument("--sent", action="store_true",
+                    help="publish every sent-box Delta")
+    ps.add_argument("--all", action="store_true",
+                    help="publish outbox + sent box (the whole issuance)")
+    ps.add_argument("--binary", action="store_true",
+                    help="treat --payload file input as raw binary (skip hex auto-detect)")
+    ps.add_argument("--cap", default=None,
+                    help="envelope cap token override (RRCP §9.2); the default mints an "
+                         "execute grant on rrcp:cmd:lxm from this store's own identity")
+    ps.add_argument("--ttl", type=int, default=None,
+                    help="envelope lifetime seconds (default: the §9 intake-horizon floor)")
+    _add_online_flags(ps)
+    _add_global_flags(ps)
+    ps.set_defaults(func=_cmd_spool_publish)
+    pi = spool_sub.add_parser(
+        "ingest",
+        help="ingest cmd=lxm jobs from the spool rx/ into the store (§11.4)",
+    )
+    pi.add_argument("spool_dir", help="RRCP spool directory root")
+    _add_online_flags(pi)
+    _add_global_flags(pi)
+    pi.set_defaults(func=_cmd_spool_ingest)
+
     # -- apply --------------------------------------------------------------
     p = sub.add_parser("apply", help="ingest a received delta payload (verify-on-ingest)")
     p.add_argument("payload", help="payload file path, or - for stdin (hex or binary)")
@@ -541,6 +584,18 @@ def _cmd_paper_import(args):
     from dacar.cli.commands import cmd_paper_import
     args.store = _store_path(args)
     return cmd_paper_import(args)
+
+
+def _cmd_spool_publish(args):
+    from dacar.cli.commands import cmd_spool_publish
+    args.store = _store_path(args)
+    return cmd_spool_publish(args)
+
+
+def _cmd_spool_ingest(args):
+    from dacar.cli.commands import cmd_spool_ingest
+    args.store = _store_path(args)
+    return cmd_spool_ingest(args)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
