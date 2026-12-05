@@ -148,7 +148,7 @@ import {
 | ------- | ---- | ---- |
 | `RnsIdentityResolver` | §3.1, §11.2.4 | Resolves a single-identity Issuer hash to its 64-byte public key via `Destination.recall` (the announce store); Threshold Groups & out-of-band identities fall through to an optional fallback resolver. Usable directly as a `KeyResolver`. |
 | `LxmfDeltaDelivery` | §11.2, §11.3 | Targeted, forward-secret Delta delivery over LXMF (store-and-forward to offline nodes), plus LXMF Paper Message export/import for air-gapped/optical (QR) transport. |
-| `RfedDeltaSync` | §11.1 | Many-to-many CRDT convergence via RFed (`RFedClient`): publish + receive signed Deltas on a shared, deployment-overridable channel, routed through verify-on-ingest — never the unauthenticated `merge()`. |
+| `RfedDeltaSync` | §11.1 | Many-to-many CRDT convergence via RFed (the v3 `RFedClient`): publish + receive signed Deltas on a shared, deployment-overridable channel over one hello-gated `rfed.link` session, routed through verify-on-ingest — never the unauthenticated `merge()`. |
 | `RnsChallengeServer` / `RnsLinkTransport` / `establishLink` | §8 | The Strict Consistency Challenge over a real RNS Link: an authoritative endpoint answering `dacar.auth.v1` requests, and the client-side `Transport` callable (+ helper to open a Link) for `ChallengeClient`. |
 
 > **The Issuer Hash must be the canonical RNS identity hash.** RNS defines an
@@ -170,10 +170,17 @@ const sync = new RfedDeltaSync({
   client,
   // topic: "dacar.policy.v1",  // deployment-overridable default
 });
-await sync.subscribe(nodeHash);          // cache the channel's stamp cost
-await sync.listen();                     // receive live fanout Deltas
-await sync.publish(deltaPayload, nodeHash);
+await sync.connect(nodeHash);            // v3 session: link (§3.1) + hello (§3.2) + raw subscribe (§4.1)
+await sync.listen();                     // receive live fanout Deltas (client.onMessage)
+await sync.publish(deltaPayload);        // fire-and-forget §4.2 post (stamps at the announced cost)
+await sync.pull();                       // drain queued posts (§4.4)
+await sync.close();                      // end the session
 ```
+
+`RfedDeltaSync` speaks the **RFed standard v3** device protocol (reticulum-js
+0.11 `@reticulum/rfed`): one hello-gated link session per node, addressed to the
+node's single `rfed.link` destination. Posts are opaque bytes to the node, so
+Dacar's compact §11.1.1 inner format rides v3 nodes unmodified.
 
 ### Strict Consistency Challenge
 

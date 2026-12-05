@@ -6,7 +6,7 @@ Dacar is a specification aiming to help with this, providing a way to grant and 
 
 - **No central server.** Every node evaluates permissions locally using its own copy of the CRDT, even fully offline.
 - **Trust flows downhill from a root.** A small set of Root Trust Anchors can delegate permissions to admins, who can delegate further, but every chain has to trace back to one of those anchors.
-- **Transport-agnostic by design.** Permission changes are small signed deltas that can travel over RFed broadcast, LXMF store-and-forward (including to offline nodes), or even physical QR codes — whatever Reticulum path is available.
+- **Transport-agnostic by design.** Permission changes are small signed deltas that can travel over RFed broadcast (an RFed standard v3 node — one `rfed.link` destination per node, hello-gated device sessions), LXMF store-and-forward (including to offline nodes), physical QR codes, or an [RRCP](https://github.com/bergie/rrcp) spool (sneakernet mounts, BLE/LoRa bearers) — whatever Reticulum path is available.
 - **Syncs eventually, not instantly.** Nodes merge state whenever they connect, with no requirement for real-time connectivity.
 - **Deny beats allow.** An explicit revocation always overrides a grant.
 - **A safety valve for high-stakes actions.** For destructive operations, a node can open an RNS.Link to an authoritative identity for a live, signed verdict instead of trusting possibly-stale local state.
@@ -72,6 +72,8 @@ Dacar acts as a decentralized authorization firewall for your off-grid systems. 
    dacar publish --all                                  # …or flush every pending locally-issued delta queued since the last `--publish`
    dacar apply delta.hex                                # ingest a received delta (verify-on-ingest)
    dacar sync                                           # pull pending deltas from the rfed channel
+   dacar spool publish /path/to/spool                   # …or queue deltas into an RRCP spool (§11.4, sneakernet)
+   dacar spool ingest /path/to/spool                    # …and ingest what came back through it
    ```
 
 6. Enforce Locally: When _Bob_ attempts to switch on the light, the local application intercepts the request and queries the local Dacar Evaluation Engine. Dacar checks its internal state and immediately approves or denies the action based on cryptographic proof—without ever needing to phone home to a central server.
