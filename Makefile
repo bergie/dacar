@@ -18,7 +18,7 @@ PYTHON ?= python3
 # dependency tree is large); default to the core count instead.
 J ?= $(shell nproc 2>/dev/null || echo 2)
 
-.PHONY: help install test clean release release-dry
+.PHONY: help install test clean release publish publish-dry
 .PHONY: install-python test-python clean-python
 .PHONY: install-js test-js clean-js js-types
 .PHONY: install-cpp test-cpp clean-cpp
@@ -42,8 +42,8 @@ help: ## Show this help
 	@echo "  install-cpp      cmake configure (fetches native deps)"
 	@echo "  test-cpp         cmake build + ctest (native Unity suites)"
 	@echo
-	@echo "  release          publish PyPI + npm + JSR"
-	@echo "  release-dry      validate all three without uploading"
+	@echo "  release          cut a version: make release V=1.8.1 (tests + bumps + commit)"
+	@echo "  publish          publish PyPI + npm + JSR (after a version cut)"
 	@echo "  release-python   twine upload to PyPI  (release-python-dry validates)"
 	@echo "  release-js       npm publish          (release-js-dry validates)"
 	@echo "  release-jsr      deno publish         (release-jsr-dry validates)"
@@ -122,8 +122,16 @@ NPM_DIST_TAG ?= rc
 NPM_PUBLISH_FLAGS ?= --access public
 JSR_PUBLISH_FLAGS ?=
 
-release: release-python release-js release-jsr
-release-dry: release-python-dry release-js-dry release-jsr-dry
+publish: release-python release-js release-jsr
+publish-dry: release-python-dry release-js-dry release-jsr-dry
+
+release: ## Cut a version: run tests, bump manifests, stamp changelog, commit
+	@if [ -z "$(V)" ]; then \
+		echo "Usage: make release V=1.8.1  (or: node scripts/release.js 1.8.1)"; \
+		exit 1; \
+	fi
+	node scripts/release.js $(V)
+
 
 release-python: ## Build sdist+wheel and upload to PyPI (twine)
 	cd python && rm -rf dist && $(PYTHON) -m build && $(PYTHON) -m twine upload dist/*

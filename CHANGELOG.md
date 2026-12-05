@@ -5,6 +5,12 @@ All notable changes to Dacar will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `scripts/release.js` (+ `make release V=<version>`): the release-prep driver for dacar/rrcp-shaped repos — a simplified `noflo/scripts/release.js`. Runs `make test`, bumps every discovered version manifest in lockstep (pyproject.toml, the package `__version__` — rewritten unconditionally after 1.7.0 shipped it stale — package.json, the two own-package package-lock entries, jsr.json), stamps the single `## [Unreleased]` changelog heading (fails loudly when missing or duplicated), writes `RELEASE_NOTES.md` for the rngit release editor, and makes one `Release <version>` commit. 16 smoketests on the pure helpers. It never tags, pushes, or publishes: `git tag v<version> && git push origin <branch> --tags` and the rngit release stay the maintainer's act. The publish pipeline (`release-python`/`release-js`/`release-jsr`, referenced by the release workflow) is unchanged; the two bare aggregates were renamed `publish`/`publish-dry`.
+
 ## [1.8.0] - 2026-12-05
 
 ### Added (Spec)
