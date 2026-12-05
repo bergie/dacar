@@ -49,7 +49,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import process from "node:process";
 
-import { Identity, toHex } from "@reticulum/core";
+import { Destination, DestType, Identity, toHex } from "@reticulum/core";
 import { MemoryStorageAdapter } from "@reticulum/core";
 import { DacarFileAdapter } from "./fileStore.js";
 import { RFedClient } from "@reticulum/rfed";
@@ -1098,7 +1098,7 @@ export {
   cmdIdentityList, cmdGrant, cmdRevoke, cmdSync, cmdPublish, cmdPush,
   cmdPaperExport, cmdPaperImport, cmdApply, cmdCheck, cmdGrants, cmdShow,
   cmdValidate, cmdPrune, cmdAliasAdd, cmdAliasRemove, cmdAliasList,
-  cmdAliasResolve, cmdLedgerAnnotate,
+  cmdAliasResolve, cmdLedgerAnnotate, cmdSpoolPublish, cmdSpoolIngest,
 };
 
 // ---------------------------------------------------------------------------
@@ -1354,8 +1354,139 @@ async function cmdPaperImport(args) {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// RRCP spool carrier (§11.4, work doc #20)
+// ---------------------------------------------------------------------------
+
+/**
+ * `dacar spool publish` — pack Delta(s) as sealed paper messages and enqueue
+ * `cmd=lxm` jobs into the spool's `tx/` (§11.4).
+ *
+ * The payloads ride the §11.3 packing (one batch envelope per paper message
+ * under the paper MDU), so what lands in the spool is exactly the paper-export
+ * artifact wrapped in an RRCP envelope. Grade routing follows RRCP §9.3 (any
+ * REVOKE → `0`, grants → `G`) and the envelope `ttl` defaults to the §9
+ * intake-horizon floor (RRCP §9.3: `ttl` ≥ the receivers' `H`). The envelope
+ * `cap` is minted from this store's own identity — a GRANT on `rrcp:cmd:lxm` /
+ * `execute` over the store's salt — unless `--cap` overrides it.
+ */
+async function cmdSpoolPublish(args) {
+  const {
+    publishToSpool,
+    gradeForPayloads,
+    mintTransportCap,
+    transportDestinationHash,
+    MIN_TTL_SECONDS,
+  } = await import("../transport/spoolSync.js");
+
+  const store = await openStore(args);
+  const aliases = await store.loadAliases();
+  const identity = await store.loadIdentity();
+  if (!identity) throw new CliError("no signing identity (run `dacar init`)");
+  const config = await store.loadConfigValidated();
+
+  const payloads = await paperSourcePayloads(args, store);
+
+  // peer addressing: an identity FILE works offline; a hash/alias needs the
+  // RNS announce store (boot is required for the recall — and for the paper
+  // packing's destination encryption either way)
+  /** @type {Uint8Array} */
+  let peerHash;
+  /** @type {import("@reticulum/core").Destination | null} */
+  let destination = null;
+  if (args["peer-identity"]) {
+    const peerIdentity = await Identity.fromBytes(
+      new Uint8Array(await readFile(String(args["peer-identity"]))),
+    );
+    if (!peerIdentity) {
+      throw new CliError(`cannot load peer RNS identity file: ${args["peer-identity"]}`);
+    }
+    peerHash = peerIdentity.identityHash;
+    destination = await Destination.OUT("lxmf.delivery", DestType.SINGLE, peerIdentity);
+  } else if (args.peer) {
+    peerHash = resolveIdentityHash(args.peer, aliases);
+  } else {
+    throw new CliError("a peer (identity hash/alias, or --peer-identity file) is required");
+  }
+
+  const configDir = await resolveRnsConfigDir(args);
+  const rns = await bootRns(configDir, args.interface || "shared", {
+    verbose: !!args.verbose,
+  });
+  if (!destination) destination = await lxmfOutDestination(rns, peerHash);
+
+  let cap = args.cap;
+  if (!cap) cap = await mintTransportCap(identity, config.primarySalt);
+
+  /** @type {string[]} */
+  let queued;
+  try {
+    queued = await publishToSpool({
+      spoolDir: String(args.spoolDir),
+      payloads,
+      peerHash,
+      senderIdentity: identity,
+      salt: config.primarySalt,
+      cap,
+      ttl: args.ttl !== undefined ? Number(args.ttl) : undefined,
+      destination,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.constructor.name === "SpoolError") {
+      throw new CliError(`spool publish: ${error.message}`);
+    }
+    throw error;
+  }
+  const grade = await gradeForPayloads(payloads);
+  err(
+    `✔ queued ${queued.length} cmd=lxm job(s) in ${args.spoolDir}/tx ` +
+      `(grade ${grade}, ttl ${args.ttl !== undefined ? args.ttl : MIN_TTL_SECONDS}s)`,
+  );
+  err(`  dst     : ${toHex(await transportDestinationHash(peerHash))} (rrcp.transport)`);
+  // durability (work doc #11): the envelope is atomically in tx/ — move the
+  // source deltas outbox → sent box, so a wiped spool is recoverable via --sent
+  await recordPublish(store, payloads, payloads.map(() => true), { recordToSent: true });
+  return 0;
+}
+
+/**
+ * `dacar spool ingest` — apply `cmd=lxm` jobs from the spool `rx/` (§11.4).
+ *
+ * Each sealed payload rides the §11.2.4 ingest path (the bound LXMRouter
+ * decrypts and dispatches by title; the DeltaReceiver enforces
+ * verify-on-ingest). Consumed `cmd=lxm` jobs are removed from `rx/`; other
+ * commands belong to the RRCP dispatcher and stay.
+ */
+async function cmdSpoolIngest(args) {
+  const { ingestFromSpool } = await import("../transport/spoolSync.js");
+
+  const store = await openStore(args);
+  const identity = await store.loadIdentity();
+  if (!identity) throw new CliError("no signing identity (run `dacar init`)");
+
+  const configDir = await resolveRnsConfigDir(args);
+  const rns = await bootRns(configDir, args.interface || "shared", {
+    verbose: !!args.verbose,
+  });
+  const { processed, applied, unsealed } = await ingestFromSpool({
+    spoolDir: String(args.spoolDir),
+    identity,
+    store,
+    rns,
+  });
+  if (processed === 0) {
+    err(`(no cmd=lxm jobs in ${args.spoolDir}/rx)`);
+  } else {
+    err(
+      `✔ ingested ${applied} delta(s) from ${unsealed}/${processed} spool job(s) in ${args.spoolDir}/rx`,
+    );
+  }
+  return 0;
+}
+
 /**
  * `dacar publish` — push signed delta(s) to the rfed channel (§11.1, docs #8/#11).
+
  *
  * Two source families (mutually exclusive):
  *   - `dacar publish <file> [<file>...]` — publish previously-signed delta
@@ -2218,6 +2349,23 @@ const SUBCOMMANDS = {
         run: cmdPaperImport,
         opts: { manifest: "string", "rns-config": "string", "rns-dir": "string", interface: "string" },
         // variable URI/file list (1..N) accessed via args._positionals
+        online: true,
+      },
+    },
+  },
+  spool: {
+    sub: {
+      publish: {
+        run: cmdSpoolPublish,
+        // peer is optional (either --peer-identity or the positional hash)
+        opts: { "peer-identity": "string", payload: "string", outbox: "boolean", sent: "boolean", all: "boolean", binary: "boolean", cap: "string", ttl: "number", "rns-config": "string", "rns-dir": "string", interface: "string" },
+        positional: ["spoolDir", "peer"],
+        online: true,
+      },
+      ingest: {
+        run: cmdSpoolIngest,
+        opts: { "rns-config": "string", "rns-dir": "string", interface: "string" },
+        positional: ["spoolDir"],
         online: true,
       },
     },
