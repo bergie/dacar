@@ -111,3 +111,4 @@ target/
 *.dylib
 *.test
 *.out
+RELEASE_NOTES.md
