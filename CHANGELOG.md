@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (Python)
 
+- The §11.4 cross-language fixture generator (`scripts/generate_rrcp_fixture.py`, work doc #20): authors the RRCP fixture the rrcp dispatcher suites consume — one `cmd=lxm` envelope (payload = sealed §11.3 Paper Message carrying one signed GRANT; transport cap minted by the store identity per §11.4; grade/TTL per RRCP §9.3) plus the pinned test key material. Everything except the ephemeral paper seal is deterministic (fixed identities, HLC, timestamps); the committed envelope bytes are the interop artifact, regenerated deliberately when the dacar codec changes. Conformance tests in `tests/test_rrcp_fixture.py` verify the deterministic header fields and that the generated artifact round-trips through dacar's own ingest path (unseal → verify-on-ingest → engine evaluate).
 
 ### Added (JavaScript)
 
@@ -31,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (Python)
 
+- The §11.4 cross-language fixture generator (`scripts/generate_rrcp_fixture.py`, work doc #20): authors the RRCP fixture the rrcp dispatcher suites consume — one `cmd=lxm` envelope (payload = sealed §11.3 Paper Message carrying one signed GRANT; transport cap minted by the store identity per §11.4; grade/TTL per RRCP §9.3) plus the pinned test key material. Everything except the ephemeral paper seal is deterministic (fixed identities, HLC, timestamps); the committed envelope bytes are the interop artifact, regenerated deliberately when the dacar codec changes. Conformance tests in `tests/test_rrcp_fixture.py` verify the deterministic header fields and that the generated artifact round-trips through dacar's own ingest path (unseal → verify-on-ingest → engine evaluate).
 - SPEC 1.8 Phase A implementation: §7.4 pre-parse limits (64 KB dropped unread, Segment Count ≤ 8, signature count ≤ 8, batch ≤ 32) and the cost-weighted verification budget — `VerificationBudget` (64 units/message, suite-0x01 weight 1; provisional 4096 units/60 s node-level window) with defer-not-drop semantics: `BudgetExhausted` is raised on exhaustion and the RFed pull/fanout and LXMF delivery paths defer (RFed pull stops with pages pending on the node; LXMF logs and defers the message) instead of silently dropping. Cheap-checks-first intake: §12 future-skew and §9 intake-horizon predicates now run before signature verification (`StateVector.intake_allowed`, used by `ingest`). §4.1.1 out-of-band anchor PQ commitments: `anchor_pq_commitments` / `anchor_soft_transition` config parsing with fail-closed validation (§13.2), single-identity scope until Group ID v2, and the mandatory `pin configured but not enforced` / soft-transition warnings (surfaced in `dacar config show`). §13.12/§13.13 store records: `pq_public_keys.msgpack` (versioned, hash-validated on load) and `identity_pq` (32-byte seed, never derived from the RNS identity key). Network receivers (`sync`, paper import) enforce the default budget; local `apply` imports remain unlimited. 26 new conformance tests in `tests/test_pq_groundwork.py`.
 
 ### Added (JavaScript)
