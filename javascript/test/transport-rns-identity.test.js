@@ -10,6 +10,9 @@ import { Keyring } from "../src/verifier.js";
 import { DeltaReceiver } from "../src/delta.js";
 import { RnsIdentityResolver } from "../src/transport/rnsIdentity.js";
 
+import { disableStamps } from "./_rns-stamps.js";
+disableStamps();
+
 const HASHER = new NamespaceHasher(Uint8Array.from({ length: 32 }, (_, i) => i));
 const GRANTEE = Uint8Array.from({ length: HASH_SIZE }, (_, i) => i + HASH_SIZE);
 const NOW = 1_700_000_000_000;

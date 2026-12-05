@@ -24,6 +24,9 @@ import { Identity, Reticulum, toHex } from "@reticulum/core";
 import { APP_NAME } from "../src/naming.js";
 import { announceIdentity } from "../src/cli/session.js";
 
+import { disableStamps } from "./_rns-stamps.js";
+disableStamps();
+
 /**
  * Headless Reticulum for these smoketests. @reticulum/core 0.10.0 (RNS 1.6.1
  * emission defaults) mines an announce proof-of-work stamp inline on the first

@@ -23,6 +23,9 @@ import { rmSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { disableStamps } from "./_rns-stamps.js";
+disableStamps();
+
 /**
  * Minimal Interface stand-in: a real EventTarget (so `transport.addInterface`
  * can `addEventListener("packet"/"closed"/"error")`) with a `connect()` that

@@ -25,6 +25,9 @@ import { Destination, DestType, Identity, Reticulum } from "@reticulum/core";
 import { APP_NAME } from "../src/naming.js";
 import { discoverRfedNode } from "../src/cli/session.js";
 
+import { disableStamps } from "./_rns-stamps.js";
+disableStamps();
+
 describe("discoverRfedNode (§11.1 autodiscovery — rfed.node)", () => {
   it("resolves with the rfed.node announce's destination hash (no derivation)", async () => {
     const rns = new Reticulum({});

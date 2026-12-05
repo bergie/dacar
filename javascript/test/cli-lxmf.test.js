@@ -37,6 +37,9 @@ import {
 import { Tuple } from "../src/tuple.js";
 import { Keyring } from "../src/verifier.js";
 
+import { disableStamps } from "./_rns-stamps.js";
+disableStamps();
+
 const HASHER = new NamespaceHasher(
   Uint8Array.from({ length: 32 }, (_, i) => i),
 );

@@ -22,6 +22,9 @@ import {
   ensureRfedPath,
 } from "../src/cli/session.js";
 
+import { disableStamps } from "./_rns-stamps.js";
+disableStamps();
+
 const NODE_HASH = Uint8Array.from({ length: 16 }, (_, i) => i + 1);
 const DEST_NAME = "rfed.channel.subscribe";
 

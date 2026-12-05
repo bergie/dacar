@@ -48,6 +48,9 @@ import {
 import { Tuple } from "../src/tuple.js";
 import { Keyring } from "../src/verifier.js";
 
+import { disableStamps } from "./_rns-stamps.js";
+disableStamps();
+
 const SALT = Uint8Array.from({ length: 32 }, (_, i) => i);
 const HASHER = new NamespaceHasher(SALT);
 const GRANTEE = Uint8Array.from({ length: HASH_SIZE }, (_, i) => HASH_SIZE + i);

@@ -19,6 +19,9 @@ import {
   messageTitle,
 } from "../src/transport/lxmfSync.js";
 
+import { disableStamps } from "./_rns-stamps.js";
+disableStamps();
+
 const HASHER = new NamespaceHasher(Uint8Array.from({ length: 32 }, (_, i) => i));
 const GRANTEE = Uint8Array.from({ length: HASH_SIZE }, (_, i) => i + HASH_SIZE);
 // Dated "now" so the §9 stale-horizon intake check (wall-clock default used by
