@@ -20,6 +20,7 @@
 #include "Dacar.h"
 #include "Dacar/RnsChallenge.h"
 #include "UdpPointInterface.h"
+#include "TestStampPolicy.h"
 
 #include <microStore/Adapters/UniversalFileSystem.h>
 
@@ -83,6 +84,11 @@ int main(int argc, char** argv) {
 		RNS::Reticulum reticulum = RNS::Reticulum();
 		reticulum.transport_enabled(true);
 		reticulum.start();
+
+		// Test-cheap announce stamp economics (see TestStampPolicy.h) — the
+		// default value-25 announce stamp would take ~60 s of CPU before the
+		// announce even leaves this process.
+		DacarTest::applyStampPolicy();
 
 		// The authority's own identity is the root trust anchor (v1 bootstrap)
 		// and the Freshness Receipt signer.

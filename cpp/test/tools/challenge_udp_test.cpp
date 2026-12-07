@@ -20,6 +20,7 @@
 #include "Dacar.h"
 #include "Dacar/RnsChallenge.h"
 #include "UdpPointInterface.h"
+#include "TestStampPolicy.h"
 
 using namespace Dacar;
 
@@ -111,6 +112,10 @@ int main() {
 		RNS::Reticulum reticulum = RNS::Reticulum();
 		reticulum.transport_enabled(true);
 		reticulum.start();
+
+		// Test-cheap announce stamp economics (see TestStampPolicy.h) — must
+		// match the authority's, or its stamped announce is dropped here.
+		DacarTest::applyStampPolicy();
 
 		// -- wait for the authority's discovery file ----------------------
 		std::string destHex;
