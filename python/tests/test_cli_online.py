@@ -26,9 +26,8 @@ from dacar import Action, DeltaReceiver, Engine, Keyring, Operation, StateVector
 from dacar.hlc import pack, physical_now_ms
 from dacar.naming import RFED_TOPIC
 from dacar.namespace import HASH_SIZE, NamespaceHasher, SALT_SIZE
-from rfed.blob import wrap_raw_channel_message
-from rfed.channel import derive_channel
-from rfed.client import PullPage, RFedRefused
+from rfed.channel import pack_raw_post
+from rfed.client import NotAccepted, Page
 from dacar.transport.rns_identity import RnsIdentityResolver
 
 from dacar.cli.commands import run_publish, run_sync, _resolve_rfed_node, _resolve_topic
@@ -69,29 +68,23 @@ class _FakeRFedClient:
     def __init__(self, identity=None):
         self.identity = identity if identity is not None else RNS.Identity()
         self.published = []  # list of (channel_name, raw payload) as handed to publish_raw
-        self.stored = []  # inner_blobs the "node" holds after each publish
+        self.stored = []  # posts the "node" holds after each publish
         self.connected_node = None
         self.hello_done = False
         self.subscribed = None
-        self.deferred = []  # list of inner_blob posts pull() returns
+        self.deferred = []  # posts pull() returns
         self.closed = 0
-        self._channels = {}
-
-    def _channel_identity(self, name):
-        if name not in self._channels:
-            self._channels[name] = derive_channel(name)[0]
-        return self._channels[name]
 
     def connect(self, node_hash):
         self.connected_node = bytes(node_hash)
 
     def hello(self):
         self.hello_done = True
-        return object()  # the §3.2 six-list; the adapter ignores its contents
+        return object()  # the §3.2 hello answer; the adapter ignores its contents
 
     def subscribe_raw(self, channel_name, wake=False):
         if not self.hello_done:
-            raise RFedRefused("no_hello", request="/channel/subscribe")
+            raise NotAccepted("no_hello", request="/channel/subscribe")
         self.subscribed = (self.connected_node, channel_name)
         return True
 
@@ -100,23 +93,19 @@ class _FakeRFedClient:
 
     def publish_raw(self, channel_name, payload):
         if not self.hello_done:
-            raise RFedRefused("no_hello", request="/channel/publish")
+            raise NotAccepted("no_hello", request="/channel/publish")
         payload = bytes(payload)
         self.published.append((channel_name, payload))
-        wrapped = wrap_raw_channel_message(
-            channel_identity=self._channel_identity(channel_name),
-            sender_identity=self.identity,
-            payload=payload,
-        )
-        self.stored.append(wrapped.inner_blob)
+        wrapped = pack_raw_post(channel_name, self.identity, payload)
+        self.stored.append(wrapped.post)
         return True
 
     def pull(self, channel_name):
         if not self.hello_done:
-            raise RFedRefused("no_hello", request="/channel/pull")
+            raise NotAccepted("no_hello", request="/channel/pull")
         posts = self.deferred[:]
         self.deferred = []
-        return PullPage(posts=posts, more=False)
+        return Page(items=posts, more=False)
 
     def close(self):
         self.closed += 1
@@ -126,17 +115,12 @@ class _FakeRFedClient:
 def _wrap_delta(delta: bytes, identity: RNS.Identity) -> bytes:
     """Wrap a Delta payload as a real rfed channel post (Dacar compact format).
 
-    Mirrors what a rfed v3 node stores after a publish: the ``inner_blob``
+    Mirrors what a rfed v3 node stores after a publish: the post
     (EC-encrypted to the derived channel) that ``pull`` later returns. Used
     to seed a fake client's deferred queue for B-side sync.
     """
-    channel_identity, _channel_hash = derive_channel(RFED_TOPIC)
-    wrapped = wrap_raw_channel_message(
-        channel_identity=channel_identity,
-        sender_identity=identity,
-        payload=delta,
-    )
-    return wrapped.inner_blob
+    wrapped = pack_raw_post(RFED_TOPIC, identity, delta)
+    return wrapped.post
 
 
 def _signed_delta(issuer_hash: bytes, signer: RNS.Identity,
@@ -275,11 +259,11 @@ class RunPublishTest(unittest.TestCase):
         ``[false, null]`` response was swallowed and the operation continued.
         """
         from dacar.cli.commands import CliError
-        from rfed.client import RFedRefused
+        from rfed.client import NotAccepted
 
         class _FailingClient(_FakeRFedClient):
             def subscribe_raw(self, channel_name, wake=False):
-                raise RFedRefused("not_allowed", request="/channel/subscribe")
+                raise NotAccepted("not_allowed", request="/channel/subscribe")
 
         identity = RNS.Identity()
         client = _FailingClient(identity=identity)
@@ -382,11 +366,11 @@ class RunSyncTest(unittest.TestCase):
         fatal to the sync's purpose.
         """
         from dacar.cli.commands import CliError
-        from rfed.client import RFedRefused
+        from rfed.client import NotAccepted
 
         class _FailingClient(_FakeRFedClient):
             def subscribe_raw(self, channel_name, wake=False):
-                raise RFedRefused("not_allowed", request="/channel/subscribe")
+                raise NotAccepted("not_allowed", request="/channel/subscribe")
 
         config, state, resolver = self._config_state_resolver(RNS.Identity().hash)
         rx = DeltaReceiver(state, resolver)

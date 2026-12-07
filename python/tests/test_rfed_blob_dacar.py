@@ -2,14 +2,16 @@
 
 The compact format reuses the RTID prelude but carries the raw §5.3 Delta in
 place of the LXMF tail, EC-encrypted to the derived channel identity. The
-framing itself (``rfed.blob.wrap_raw_channel_message``, the §4.2 stamp) is the
-standalone ``rfed`` package's (0.2.0, RFed v3) and is tested upstream; these
-tests cover the Dacar-side unwrapper (:func:`unwrap_dacar_delta`) against
-*real* wrapped posts: round-trip, magic verification, MTU sizing, and
-cross-checks against the LXMF envelope it replaces. The transport-level
-verify-on-ingest routing is covered by :mod:`tests.test_transport_rfed`.
+framing itself (``rfed.channel.pack_raw_post``, the §4.2 stamp) is the
+standalone ``rfed`` package's (1.0.1, the upstream RFed node + device client)
+and is tested upstream; these tests cover the Dacar-side unwrapper
+(:func:`unwrap_dacar_delta`) against *real* wrapped posts: round-trip, magic
+verification, MTU sizing, and cross-checks against the LXMF envelope it
+replaces. The transport-level verify-on-ingest routing is covered by
+:mod:`tests.test_transport_rfed`.
 
-Requires the ``rns`` package (``dacar[transport]`` extra); no ``lxmf`` needed.
+Requires the ``dacar[transport]`` extra (``rns``, plus ``lxmf`` — rfed 1.0.1's
+channel framing imports it).
 """
 
 from __future__ import annotations
@@ -18,11 +20,11 @@ import unittest
 import RNS
 
 from dacar.transport.rfed_compact import unwrap_dacar_delta
-from rfed.blob import wrap_raw_channel_message
-from rfed.channel import derive_channel
+from rfed.channel import derive_channel, pack_raw_post
 from rfed.constants import (
-    MAGIC_RTID,
+    MAGIC_LENGTH,
     PRELUDE_LENGTH,
+    PRELUDE_MAGIC,
     PUBLIC_KEY_LENGTH,
 )
 from dacar.naming import RFED_TOPIC
@@ -43,12 +45,8 @@ class UnwrapDacarDeltaTest(unittest.TestCase):
         self.channel_identity, self.channel_hash = derive_channel(RFED_TOPIC)
         self.sender = RNS.Identity()
 
-    def _wrap(self, delta: bytes, channel_identity=None):
-        return wrap_raw_channel_message(
-            channel_identity=channel_identity or self.channel_identity,
-            sender_identity=self.sender,
-            payload=delta,
-        )
+    def _wrap(self, delta: bytes):
+        return pack_raw_post(RFED_TOPIC, self.sender, delta)
 
     def test_round_trips_a_typical_delta(self):
         delta = _delta()
@@ -59,7 +57,7 @@ class UnwrapDacarDeltaTest(unittest.TestCase):
         self.assertEqual(bytes(wrapped.channel_hash), bytes(self.channel_hash))
 
         decoded = unwrap_dacar_delta(
-            inner_blob=wrapped.inner_blob, channel_identity=self.channel_identity
+            inner_blob=wrapped.post, channel_identity=self.channel_identity
         )
         self.assertEqual(decoded.delta, delta)
         self.assertEqual(decoded.sender_pub, self.sender.get_public_key())
@@ -70,10 +68,10 @@ class UnwrapDacarDeltaTest(unittest.TestCase):
         """The inner plaintext must be RTID ‖ sender_pub(64) ‖ delta (§11.1)."""
         delta = _delta()
         wrapped = self._wrap(delta)
-        plaintext = bytes(self.channel_identity.decrypt(wrapped.inner_blob))
-        self.assertEqual(plaintext[: len(MAGIC_RTID)], MAGIC_RTID)
+        plaintext = bytes(self.channel_identity.decrypt(wrapped.post))
+        self.assertEqual(plaintext[:MAGIC_LENGTH], PRELUDE_MAGIC)
         self.assertEqual(
-            plaintext[len(MAGIC_RTID) : PRELUDE_LENGTH],
+            plaintext[MAGIC_LENGTH:PRELUDE_LENGTH],
             self.sender.get_public_key(),
         )
         self.assertEqual(plaintext[PRELUDE_LENGTH:], delta)
@@ -84,10 +82,10 @@ class UnwrapDacarDeltaTest(unittest.TestCase):
         still fit a single packet (inner_blob + framing under the 500 B MTU)."""
         wrapped = self._wrap(_delta())
         # inner_blob + channel_hash(16) + a 32-byte stamp at the §4.2 layout.
-        total = len(wrapped.inner_blob) + 16 + 32
+        total = len(wrapped.post) + 16 + 32
         self.assertLessEqual(
             total, RNS_MTU,
-            f"{total}B > {RNS_MTU}B MTU (inner_blob {len(wrapped.inner_blob)}B); "
+            f"{total}B > {RNS_MTU}B MTU (inner_blob {len(wrapped.post)}B); "
             "Dacar's compact inner format must fit a typical Delta under MTU",
         )
 
@@ -97,7 +95,7 @@ class UnwrapDacarDeltaTest(unittest.TestCase):
         wrapped = self._wrap(_delta())
         with self.assertRaises(ValueError):
             unwrap_dacar_delta(
-                inner_blob=wrapped.inner_blob, channel_identity=other_identity
+                inner_blob=wrapped.post, channel_identity=other_identity
             )
 
     def test_unwrap_rejects_bad_magic(self):
@@ -112,7 +110,7 @@ class UnwrapDacarDeltaTest(unittest.TestCase):
 
     def test_unwrap_rejects_short_plaintext(self):
         """A plaintext shorter than the prelude is refused."""
-        short = self.channel_identity.encrypt(MAGIC_RTID + b"\x00")
+        short = self.channel_identity.encrypt(PRELUDE_MAGIC + b"\x00")
         with self.assertRaises(ValueError):
             unwrap_dacar_delta(
                 inner_blob=bytes(short), channel_identity=self.channel_identity

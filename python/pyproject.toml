@@ -32,14 +32,14 @@ dependencies = [
     # 1.6.2 stamps by default, pairing with the @reticulum/* 0.11.0 wire
     # protocol (enforced announce/path-request/link-request stamps).
     "rns>=1.6.2",
-    # RFed (Reticulum Federation) channel client — the §11.1 transport
-    # adapter and CLI wrap it. Extracted from the former `dacar.rfed`
-    # subpackage into its own pip package
-    # (https://github.com/bergie/rfed-python). 0.2.0 is the RFed standard v3
-    # device client (one rfed.link destination per node, hello-gated session,
-    # §4 channels) — mirrors @reticulum/rfed 0.11; the v1 wire surface is
-    # retired.
-    "rfed>=0.2.0",
+    # RFed — the §11.1 transport adapter and CLI wrap its device client.
+    # 1.0.1 is the upstream RFed node + device client
+    # (https://github.com/jrl290/RFed, by the standard's author), which
+    # superseded the former ``dacar.rfed``/bergie rfed-python 0.2.0 client
+    # (one rfed.link destination per node, hello-gated session, §4 channels).
+    # It needs lxmf at module import (channel framing, LXMF stamper), so the
+    # transport extra's lxmf floor below pairs with it.
+    "rfed>=1.0.1",
 ]
 
 [project.scripts]
@@ -49,8 +49,9 @@ dacar = "dacar.cli:main"
 transport = [
     # LXMF — §11.2 targeted Delta delivery + §11.3 Paper Messages.
     # The §8 RNS Challenge adapters use `rns`, which is a base dependency.
-    # 1.3.1 pairs with rns>=1.6.1 and the @reticulum/lxmf 0.10.0 wire protocol.
-    "lxmf>=1.3.1",
+    # 1.3.2 pairs with rns>=1.6.2 and is rfed 1.0.1's floor (its channel
+    # framing rides LXMF's stamper).
+    "lxmf>=1.3.2",
 ]
 
 [project.urls]

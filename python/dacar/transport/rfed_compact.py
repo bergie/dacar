@@ -20,10 +20,11 @@ subscribers, invisible to the Python/JS RFed nodes and to other RFed channel
 applications (keyed by ``channel_hash``).
 
 Framing (the RTID envelope and the §4.2 stamp) lives in the standalone
-``rfed`` package (0.2.0, the RFed v3 client — https://github.com/bergie/rfed-python):
-the adapter publishes via ``RFedClient.publish_raw`` and tests build posts
-with ``rfed.blob.wrap_raw_channel_message``. This module holds only the
-Dacar-specific unwrap.
+``rfed`` package (1.0.1, the upstream RFed node + device client —
+https://github.com/jrl290/RFed): the adapter publishes via
+``RFedClient.publish_raw`` and tests build posts with
+``rfed.channel.pack_raw_post``. This module holds only the Dacar-specific
+unwrap.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from dataclasses import dataclass
 
 import RNS
 
-from rfed.constants import MAGIC_LENGTH, MAGIC_RTID, PRELUDE_LENGTH
+from rfed.constants import MAGIC_LENGTH, PRELUDE_LENGTH, PRELUDE_MAGIC
 
 __all__ = [
     "DecodedDacarDelta",
@@ -61,7 +62,7 @@ def unwrap_dacar_delta(
 ) -> DecodedDacarDelta:
     """Decrypt a Dacar compact inner format ``inner_blob`` (§11.1.1).
 
-    Inverse of ``rfed.blob.wrap_raw_channel_message``: EC-decrypts with the
+    Inverse of ``rfed.channel.pack_raw_post``: EC-decrypts with the
     channel identity, verifies the RTID magic, recovers the sender public
     key, and returns the carried ``delta`` bytes. The Delta is **not**
     signature-verified here — that is deferred to verify-on-ingest
@@ -83,7 +84,7 @@ def unwrap_dacar_delta(
 
     # Verify magic — receivers MUST refuse blobs without "RTID".
     magic = plaintext[:MAGIC_LENGTH]
-    if magic != MAGIC_RTID:
+    if magic != PRELUDE_MAGIC:
         raise ValueError(
             f'rfed prelude magic mismatch: expected "RTID", got {magic!r}'
         )

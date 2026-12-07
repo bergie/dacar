@@ -4,7 +4,7 @@ The Dacar-specific logic is the compact inner format (raw §5.3 Delta in the
 RTID prelude, no LXMF envelope) routed through verify-on-ingest; the rfed
 machinery (channel derivation, EC envelope, PoW stamp, hello-gated session
 wire format) is exercised in the standalone ``rfed`` package's test suite
-(https://github.com/bergie/rfed-python) and upstream and is not re-tested
+(https://github.com/jrl290/RFed) and is not re-tested
 here. A *fake* RFed v3 ``RFedClient`` records publishes and replays
 ``on_message``/``pull``, so the adapter is tested without a live Reticulum —
 mirroring ``javascript/test/transport-rfed.test.js``.
@@ -13,7 +13,8 @@ The :meth:`RfedDeltaSync.pull` path unwraps a *real* rfed ``inner_blob``
 (EC-encrypted to the derived channel) so the decrypt→recover-Delta→verify-on-
 ingest path is genuinely exercised end-to-end.
 
-Requires the ``rns`` package (``dacar[transport]`` extra); no ``lxmf`` needed.
+Requires the ``dacar[transport]`` extra (``rns``, plus ``lxmf`` — rfed 1.0.1's
+channel framing imports it).
 """
 
 from __future__ import annotations
@@ -29,9 +30,8 @@ from dacar.hlc import pack, physical_now_ms
 from dacar.namespace import HASH_SIZE, NamespaceHasher, SALT_SIZE
 from dacar.naming import RFED_TOPIC
 from dacar.transport.rfed_compact import unwrap_dacar_delta
-from rfed.blob import wrap_raw_channel_message
-from rfed.channel import derive_channel
-from rfed.client import PullPage, RFedRefused
+from rfed.channel import derive_channel, pack_raw_post
+from rfed.client import NotAccepted, Page
 from dacar.transport.rfed_sync import RfedDeltaSync
 
 from tests._rns_fixture import ensure_headless
@@ -77,11 +77,11 @@ class _FakeRFedClient:
 
     def hello(self):
         self.hello_done = True
-        return object()  # the §3.2 six-list; the adapter ignores its contents
+        return object()  # the §3.2 hello answer; the adapter ignores its contents
 
     def subscribe_raw(self, channel_name, wake=False):
         if not self.hello_done:
-            raise RFedRefused("no_hello")
+            raise NotAccepted("no_hello")
         self.subscribed = (self.connected_node, channel_name)
         return True
 
@@ -90,16 +90,16 @@ class _FakeRFedClient:
 
     def publish_raw(self, channel_name, payload):
         if not self.hello_done:
-            raise RFedRefused("no_hello")
+            raise NotAccepted("no_hello")
         self.published.append((channel_name, bytes(payload)))
         return True
 
     def pull(self, channel_name):
         if not self.hello_done:
-            raise RFedRefused("no_hello")
+            raise NotAccepted("no_hello")
         posts = self.deferred[:]
         self.deferred = []
-        return PullPage(posts=posts, more=False)
+        return Page(items=posts, more=False)
 
     def close(self):
         self.closed += 1
@@ -279,14 +279,9 @@ class RfedDeltaSyncTest(unittest.TestCase):
         client = _FakeRFedClient(self.identity)
         sync = RfedDeltaSync(receiver=rx, client=client)
 
-        channel_identity, _channel_hash = derive_channel(RFED_TOPIC)
         delta = _op(self.issuer, signer=self.identity.sig_prv).to_payload()
-        wrapped = wrap_raw_channel_message(
-            channel_identity=channel_identity,
-            sender_identity=self.identity,
-            payload=delta,
-        )
-        client.deferred.append(wrapped.inner_blob)
+        wrapped = pack_raw_post(RFED_TOPIC, self.identity, delta)
+        client.deferred.append(wrapped.post)
 
         sync.connect(NODE)
         applied = sync.pull()
@@ -299,13 +294,8 @@ class RfedDeltaSyncTest(unittest.TestCase):
         client = _FakeRFedClient(self.identity)
         sync = RfedDeltaSync(receiver=rx, client=client)
 
-        other_identity, _ = derive_channel("dacar.policy.other")
-        wrapped = wrap_raw_channel_message(
-            channel_identity=other_identity,
-            sender_identity=self.identity,
-            payload=b"\x01\x02\x03",
-        )
-        client.deferred.append(wrapped.inner_blob)
+        wrapped = pack_raw_post("dacar.policy.other", self.identity, b"\x01\x02\x03")
+        client.deferred.append(wrapped.post)
 
         sync.connect(NODE)
         self.assertEqual(sync.pull(), 0)

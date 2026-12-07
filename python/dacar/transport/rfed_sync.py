@@ -9,29 +9,30 @@ ingest seam (:meth:`DeltaReceiver.apply_payload`, §11.2) as LXMF and optical
 delivery — **never** through the unauthenticated :meth:`StateVector.merge`
 path. A forged or stale Delta is simply dropped before it can mutate state.
 
-:class:`RfedDeltaSync` wraps a :class:`rfed.client.RFedClient` — the **RFed
-standard v3** device side (the ``rfed`` 0.2.0 package, mirroring
-``@reticulum/rfed`` 0.11). The device holds **one link** to the node's
-``rfed.link`` destination (RFed §3): :meth:`connect` opens it and identifies,
-the hello gates the session, then subscribe/publish/pull ride the held link
-(§4). A Delta travels in Dacar's **compact inner format** (§11.1.1): the raw
-§5.3 payload is placed straight after the RTID source-identity prelude and
-EC-encrypted to the derived channel identity — no LXMF envelope, which would
-only duplicate the Delta's own destination/source/signature/timestamp. On
-receipt the channel is the feed discriminator (every post on it is a Dacar
-Delta), and the recovered Delta bytes are fed to the :class:`DeltaReceiver`.
-The wire protocol is identical for raw and LXMF posts — the node knows a
-channel as a 16-byte hash and nothing more (RFed §4.2); only this client's
-local decode differs.
+:class:`RfedDeltaSync` wraps a :class:`rfed.client.RFedClient` — the device
+side of the ``rfed`` 1.0.1 package (the upstream RFed node + device client,
+https://github.com/jrl290/RFed, standard v3). The device holds **one link**
+to the node's ``rfed.link`` destination (RFed §3): :meth:`connect` opens it
+and identifies, the hello gates the session, then subscribe/publish/pull
+ride the held link (§4). A Delta travels in Dacar's **compact inner format**
+(§11.1.1): the raw §5.3 payload is placed straight after the RTID
+source-identity prelude and EC-encrypted to the derived channel identity —
+no LXMF envelope, which would only duplicate the Delta's own
+destination/source/signature/timestamp. On receipt the channel is the feed
+discriminator (every post on it is a Dacar Delta), and the recovered Delta
+bytes are fed to the :class:`DeltaReceiver`. The wire protocol is identical
+for raw and LXMF posts — the node knows a channel as a 16-byte hash and
+nothing more (RFed §4.2); only this client's local decode differs.
 
 §11.2 targeted delivery and §11.3 air-gapped/optical transport still use full
 LXMF framing (:mod:`dacar.transport.lxmf_sync`, Paper Messages); only the RFed
 broadcast channel uses the compact format.
 
 This module is part of the optional transport layer: importing the pure core
-never pulls it in. It depends only on ``rns`` + the ``rfed`` package, so —
-unlike the LXMF adapters — it needs no extra beyond the ``transport`` extra's
-``rns`` base. It mirrors ``javascript/src/transport/rfedSync.js``.
+never pulls it in. It depends on ``rns`` + the ``rfed`` package; note that
+rfed 1.0.1's channel framing imports ``lxmf`` at module level (its channel
+posts ride LXMF's stamper), so the rfed adapter transitively needs lxmf too.
+It mirrors ``javascript/src/transport/rfedSync.js``.
 
 Typical use::
 
@@ -128,8 +129,9 @@ class RfedDeltaSync:
         Uses ``subscribe_raw`` so incoming posts decode via the Dacar compact
         inner format, not the LXMF path. Raises on any refusal — a failed
         session must not be mistaken for a synced one. Returns the hello
-        answer (§3.2 six-list; unused here beyond success, surfaced for
-        callers that want the node's state).
+        answer (the client's §3.2 :class:`~rfed.client.HelloAnswer`;
+        unused here beyond success, surfaced for callers that want the
+        node's state).
         """
         if not isinstance(node_hash, (bytes, bytearray)):
             raise TypeError("node_hash must be bytes")
@@ -266,7 +268,7 @@ class RfedDeltaSync:
         more = True
         while more:
             page = self._client.pull(self._topic)
-            for post in getattr(page, "posts", ()):
+            for post in page.items:
                 try:
                     decoded = unwrap_dacar_delta(
                         inner_blob=post, channel_identity=channel_identity
