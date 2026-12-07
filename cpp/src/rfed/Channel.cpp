@@ -6,6 +6,8 @@
 
 #include "Channel.h"
 
+#include "Constants.h"
+
 #include "microReticulum/Cryptography/Hashes.h"
 
 #include <cstring>
@@ -57,6 +59,16 @@ namespace RFed {
 			RNS::Identity::full_hash(RNS::Bytes("lxmf.delivery"))
 				.left(RNS::Type::Identity::NAME_HASH_LENGTH / 8);
 		return RNS::Identity::truncated_hash(name_hash + identity.hash());
+	}
+
+	RNS::Bytes pack_raw_post(
+		const RNS::Identity& channel_identity,
+		const RNS::Identity& sender_identity,
+		const RNS::Bytes& payload
+	) {
+		const RNS::Bytes magic(MAGIC_RTID);
+		const RNS::Bytes plaintext = magic + sender_identity.get_public_key() + payload;
+		return channel_identity.encrypt(plaintext);
 	}
 
 }

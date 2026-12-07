@@ -46,12 +46,15 @@ void testUnwrapsPythonWrappedDelta() {
 	const RNS::Bytes inner_blob = bytesFromHex(c.inner_blob_hex);
 	const RNS::Bytes rfed_payload = bytesFromHex(c.rfed_payload_hex);
 
-	// The rfed payload framing: channel_hash(16) ‖ inner_blob (no stamp).
-	const RFed::FanoutPayload parsed = RFed::parse_fanout_payload(rfed_payload);
-	TEST_ASSERT_TRUE(parsed.channel_hash == channel.channel_hash);
-	TEST_ASSERT_TRUE(parsed.inner_blob == inner_blob);
+	// The fixture's rfed_payload is the v1 fanout frame
+	// channel_hash(16) ‖ inner_blob — its inner_blob is what v3 carries as
+	// the post, so the frame split pins the fixture shape and the post is
+	// then decrypted as the v3 standard serves it.
+	TEST_ASSERT_TRUE(rfed_payload.left(RFed::HASH_LENGTH) == channel.channel_hash);
+	const RNS::Bytes post = rfed_payload.mid(RFed::HASH_LENGTH);
+	TEST_ASSERT_TRUE(post == inner_blob);
 
-	const DecodedDacarDelta decoded = unwrap_dacar_delta(inner_blob, channel.identity);
+	const DecodedDacarDelta decoded = unwrap_dacar_delta(post, channel.identity);
 	TEST_ASSERT_TRUE(decoded.delta == delta);
 	TEST_ASSERT_TRUE(decoded.sender_pub == bytesFromHex(c.sender_pub_hex));
 	TEST_ASSERT_TRUE(decoded.sender_identity.hash() == fixtureSender().identity.hash());
@@ -62,17 +65,14 @@ void testWrapUnwrapRoundtrip() {
 	const RFed::Channel sender = fixtureSender();
 	const RNS::Bytes delta = bytesFromHex(DacarFixtures::RFED_COMPACT_CASES[0].delta_hex);
 
-	const RFed::RfedPayload wrapped = wrap_dacar_delta(
+	const RFed::PackedPost wrapped = wrap_dacar_delta(
 		channel.identity, sender.identity, delta);
 	TEST_ASSERT_TRUE(wrapped.channel_hash == channel.channel_hash);
-	TEST_ASSERT_TRUE(wrapped.channel_delivery_hash ==
-		RFed::delivery_hash_for(channel.identity));
 	TEST_ASSERT_EQUAL_size_t(0, wrapped.stamp.size());
-	TEST_ASSERT_EQUAL_size_t(
-		RFed::HASH_LENGTH + wrapped.inner_blob.size(), wrapped.rfed_payload.size());
 
-	const RFed::FanoutPayload parsed = RFed::parse_fanout_payload(wrapped.rfed_payload);
-	const DecodedDacarDelta decoded = unwrap_dacar_delta(parsed.inner_blob, channel.identity);
+	// The post round-trips through the §4.2 shape: what wrap made is what
+	// publish_raw sends and what the §3.4 push serves.
+	const DecodedDacarDelta decoded = unwrap_dacar_delta(wrapped.post, channel.identity);
 	TEST_ASSERT_TRUE(decoded.delta == delta);
 	TEST_ASSERT_TRUE(decoded.sender_pub == sender.identity.get_public_key());
 }
@@ -82,20 +82,15 @@ void testStampedWrapCarriesValidatingStamp() {
 	const RFed::Channel sender = fixtureSender();
 	const RNS::Bytes delta = bytesFromHex(DacarFixtures::RFED_COMPACT_CASES[0].delta_hex);
 
-	const RFed::RfedPayload wrapped = wrap_dacar_delta(
+	const RFed::PackedPost wrapped = wrap_dacar_delta(
 		channel.identity, sender.identity, delta, 12);
 	TEST_ASSERT_EQUAL_size_t(RFed::STAMP_SIZE, wrapped.stamp.size());
-	TEST_ASSERT_EQUAL_size_t(
-		RFed::HASH_LENGTH + wrapped.inner_blob.size() + RFed::STAMP_SIZE,
-		wrapped.rfed_payload.size());
-	// The appended stamp validates against the SEND-form framing.
+	// The stamp validates against the post it travels with (§4.2).
 	TEST_ASSERT_TRUE(RFed::validate_channel_stamp(
-		wrapped.channel_hash, wrapped.inner_blob, wrapped.stamp, 12));
-	// The SEND payload splits into exactly the constituent parts.
-	const RFed::SendPayload parsed = RFed::parse_send_payload(wrapped.rfed_payload);
-	TEST_ASSERT_TRUE(parsed.channel_hash == wrapped.channel_hash);
-	TEST_ASSERT_TRUE(parsed.inner_blob == wrapped.inner_blob);
-	TEST_ASSERT_TRUE(parsed.stamp == wrapped.stamp);
+		wrapped.channel_hash, wrapped.post, wrapped.stamp, 12));
+	// And the stamped post still round-trips.
+	const DecodedDacarDelta decoded = unwrap_dacar_delta(wrapped.post, channel.identity);
+	TEST_ASSERT_TRUE(decoded.delta == delta);
 }
 
 void testUnwrapRejectsWrongChannelAndGarbage() {

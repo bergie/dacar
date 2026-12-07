@@ -128,32 +128,315 @@ void testGenerateChannelStampProducesValidatingStamps() {
 	}
 }
 
-// -- payload framing --------------------------------------------------------------
+// -- §2 node announce -------------------------------------------------------------
 
-void testParseFanoutPayload() {
-	const RNS::Bytes channel_hash = fromHex(DacarFixtures::RFED_CHANNEL_CASES[0].channel_hash_hex);
-	const RNS::Bytes inner_blob("inner-blob-bytes");
-	const RNS::Bytes payload = channel_hash + inner_blob;
-	const FanoutPayload parsed = parse_fanout_payload(payload);
-	TEST_ASSERT_TRUE(parsed.channel_hash == channel_hash);
-	TEST_ASSERT_TRUE(parsed.inner_blob == inner_blob);
-	// Too short -> throws.
-	TEST_ASSERT_THROW(parse_fanout_payload(channel_hash.left(15)), std::invalid_argument);
-	TEST_ASSERT_THROW(parse_fanout_payload(RNS::Bytes()), std::invalid_argument);
+void testDecodeNodeAnnounceMatchesStandard() {
+	// [name, cost, version, backup] — a stamping node with backup.
+	MsgPack::Packer p;
+	p.packArraySize(4);
+	p.pack("relay-1");
+	p.pack<uint32_t>(12);
+	p.pack<uint32_t>(3);
+	p.packBool(true);
+	const NodeAnnounce a = decode_node_announce(RNS::Bytes(p.data(), p.size()));
+	TEST_ASSERT_EQUAL_STRING("relay-1", a.name.c_str());
+	TEST_ASSERT_TRUE(a.has_stamp_cost);
+	TEST_ASSERT_EQUAL_size_t(12, a.stamp_cost);
+	TEST_ASSERT_EQUAL_UINT64(3, a.version);
+	TEST_ASSERT_TRUE(a.backup);
+	TEST_ASSERT_TRUE(a.usable());
+
+	// A node that asks no cost: nil. Stamping disabled, still usable.
+	MsgPack::Packer nil_p;
+	nil_p.packArraySize(4);
+	nil_p.pack("quiet");
+	nil_p.packNil();
+	nil_p.pack<uint32_t>(3);
+	nil_p.packBool(false);
+	const NodeAnnounce quiet = decode_node_announce(RNS::Bytes(nil_p.data(), nil_p.size()));
+	TEST_ASSERT_FALSE(quiet.has_stamp_cost);
+	TEST_ASSERT_TRUE(quiet.usable());
+
+	// A version this client does not speak is not usable.
+	MsgPack::Packer old_p;
+	old_p.packArraySize(4);
+	old_p.pack("old");
+	old_p.packNil();
+	old_p.pack<uint32_t>(2);
+	old_p.packBool(false);
+	TEST_ASSERT_FALSE(decode_node_announce(RNS::Bytes(old_p.data(), old_p.size())).usable());
+
+	// A form the standard does not describe throws.
+	TEST_ASSERT_THROW(decode_node_announce(RNS::Bytes()), std::invalid_argument);
+	TEST_ASSERT_THROW(decode_node_announce(RNS::Bytes("garbage")), std::invalid_argument);
+	MsgPack::Packer short_p;
+	short_p.packArraySize(2);
+	short_p.pack("x");
+	short_p.packNil();
+	TEST_ASSERT_THROW(decode_node_announce(RNS::Bytes(short_p.data(), short_p.size())),
+		std::invalid_argument);
 }
 
-void testParseSendPayload() {
+// -- §3.2 hello answer ---------------------------------------------------------------
+
+void testDecodeHelloAnswer() {
+	// The six-list: channels, Distros, relays, waiting, LXMF held, VIP cost.
+	MsgPack::Packer p;
+	p.packArraySize(7);
+	p.packBool(true);
+	p.packArraySize(0);  // channels
+	p.packArraySize(0);  // Distros
+	p.packArraySize(0);  // relays
+	p.packArraySize(0);  // waiting
+	p.pack<uint32_t>(0); // LXMF held
+	p.packNil();         // the announced cost applies
+	const HelloAnswer a = decode_hello_answer(RNS::Bytes(p.data(), p.size()));
+	TEST_ASSERT_TRUE(a.ok);
+	TEST_ASSERT_FALSE(a.has_vip_cost);
+
+	// A VIP is told its own cost at every hello (§3.2 position 6).
+	MsgPack::Packer vip_p;
+	vip_p.packArraySize(7);
+	vip_p.packBool(true);
+	vip_p.packArraySize(0);
+	vip_p.packArraySize(0);
+	vip_p.packArraySize(0);
+	vip_p.packArraySize(0);
+	vip_p.pack<uint32_t>(2);
+	vip_p.pack<uint32_t>(0); // VIP tier 0: no stamp asked
+	const HelloAnswer vip = decode_hello_answer(RNS::Bytes(vip_p.data(), vip_p.size()));
+	TEST_ASSERT_TRUE(vip.ok);
+	TEST_ASSERT_TRUE(vip.has_vip_cost);
+	TEST_ASSERT_EQUAL_size_t(0, vip.vip_cost);
+
+	// A refusal decodes to ok=false with the node's reason.
+	MsgPack::Packer no_p;
+	no_p.packArraySize(2);
+	no_p.packBool(false);
+	no_p.pack("no_backup");
+	const HelloAnswer refused = decode_hello_answer(RNS::Bytes(no_p.data(), no_p.size()));
+	TEST_ASSERT_FALSE(refused.ok);
+	TEST_ASSERT_EQUAL_STRING("no_backup", refused.reason.c_str());
+
+	// A form the standard does not describe throws.
+	TEST_ASSERT_THROW(decode_hello_answer(RNS::Bytes()), std::runtime_error);
+	MsgPack::Packer bad_p;
+	bad_p.packBool(true);
+	TEST_ASSERT_THROW(decode_hello_answer(RNS::Bytes(bad_p.data(), bad_p.size())),
+		std::invalid_argument);
+}
+
+// -- §3.3 acceptances and refusals -----------------------------------------------------
+
+void testDecodeAccepted() {
+	MsgPack::Packer p;
+	p.packArraySize(1);
+	p.packBool(true);
+	decode_accepted(RNS::Bytes(p.data(), p.size())); // [true] — returns
+
+	// [false, reason] throws Refused with the node's reason.
+	MsgPack::Packer no_p;
+	no_p.packArraySize(2);
+	no_p.packBool(false);
+	no_p.pack("stamp_invalid");
+	try {
+		decode_accepted(RNS::Bytes(no_p.data(), no_p.size()));
+		TEST_FAIL_MESSAGE("a refusal must throw");
+	}
+	catch (const Refused& e) {
+		TEST_ASSERT_EQUAL_STRING("stamp_invalid", e.reason.c_str());
+	}
+
+	// A form the standard does not describe throws.
+	MsgPack::Packer bad_p;
+	bad_p.pack<uint32_t>(7);
+	TEST_ASSERT_THROW(decode_accepted(RNS::Bytes(bad_p.data(), bad_p.size())),
+		std::invalid_argument);
+	TEST_ASSERT_THROW(decode_accepted(RNS::Bytes()), std::runtime_error);
+}
+
+// -- §4.4 pull page ---------------------------------------------------------------------
+
+void testDecodePullPage() {
+	const RNS::Bytes post_a("post-a-bytes");
+	const RNS::Bytes post_b("post-b-bytes");
+	MsgPack::Packer p;
+	p.packArraySize(3);
+	p.packBool(true);
+	p.packArraySize(2);
+	p.packBinary(post_a.data(), post_a.size());
+	p.packBinary(post_b.data(), post_b.size());
+	p.packBool(true);
+	const PullPage page = decode_pull_page(RNS::Bytes(p.data(), p.size()));
+	TEST_ASSERT_EQUAL_size_t(2, page.posts.size());
+	TEST_ASSERT_TRUE(page.posts[0] == post_a);
+	TEST_ASSERT_TRUE(page.posts[1] == post_b);
+	TEST_ASSERT_TRUE(page.more);
+
+	// An empty final page: no more.
+	MsgPack::Packer last_p;
+	last_p.packArraySize(3);
+	last_p.packBool(true);
+	last_p.packArraySize(0);
+	last_p.packBool(false);
+	const PullPage last = decode_pull_page(RNS::Bytes(last_p.data(), last_p.size()));
+	TEST_ASSERT_EQUAL_size_t(0, last.posts.size());
+	TEST_ASSERT_FALSE(last.more);
+
+	// A refusal (the pull has none in the table, but the decoder refuses
+	// loudly rather than inventing a page).
+	MsgPack::Packer no_p;
+	no_p.packArraySize(2);
+	no_p.packBool(false);
+	no_p.pack("failed");
+	TEST_ASSERT_THROW(decode_pull_page(RNS::Bytes(no_p.data(), no_p.size())), Refused);
+
+	// A form the standard does not describe throws.
+	MsgPack::Packer bad_p;
+	bad_p.packArraySize(2);
+	bad_p.packBool(true);
+	bad_p.packBool(false);
+	TEST_ASSERT_THROW(decode_pull_page(RNS::Bytes(bad_p.data(), bad_p.size())),
+		std::invalid_argument);
+}
+
+// -- §3.4 delivery push -----------------------------------------------------------------
+
+void testDecodeChannelDelivery() {
 	const RNS::Bytes channel_hash = fromHex(DacarFixtures::RFED_CHANNEL_CASES[0].channel_hash_hex);
-	const RNS::Bytes inner_blob("inner-blob-bytes");
+	const RNS::Bytes post("the-ec-wrapped-post");
+	MsgPack::Packer p;
+	p.packArraySize(2);
+	p.packBinary(channel_hash.data(), channel_hash.size());
+	p.packBinary(post.data(), post.size());
+	const ChannelDelivery delivery = decode_channel_delivery(RNS::Bytes(p.data(), p.size()));
+	TEST_ASSERT_TRUE(delivery.channel_hash == channel_hash);
+	TEST_ASSERT_TRUE(delivery.post == post);
+
+	// A form the standard does not describe throws — the push is answered
+	// [false, "invalid"] without crashing.
+	TEST_ASSERT_THROW(decode_channel_delivery(RNS::Bytes()), std::invalid_argument);
+	TEST_ASSERT_THROW(decode_channel_delivery(RNS::Bytes("garbage")), std::invalid_argument);
+	MsgPack::Packer short_hash_p;
+	short_hash_p.packArraySize(2);
+	short_hash_p.packBinary(channel_hash.data(), 15); // one byte short of bin(16)
+	short_hash_p.packBinary(post.data(), post.size());
+	TEST_ASSERT_THROW(decode_channel_delivery(RNS::Bytes(short_hash_p.data(), short_hash_p.size())),
+		std::invalid_argument);
+}
+
+// -- request packers ---------------------------------------------------------------------
+
+void testPackHelloRequest() {
+	const RNS::Bytes packed = pack_hello_request(true);
+	// fixarray(2) ‖ true ‖ nil (§3.2; this client always sends a nil since).
+	TEST_ASSERT_EQUAL_size_t(3, packed.size());
+	TEST_ASSERT_EQUAL_UINT8(0x92, packed[0]);
+	TEST_ASSERT_EQUAL_UINT8(0xc3, packed[1]); // true
+	TEST_ASSERT_EQUAL_UINT8(0xc0, packed[2]); // nil
+}
+
+void testPackSubscribeRequest() {
+	const RNS::Bytes hash = fromHex(DacarFixtures::RFED_CHANNEL_CASES[0].channel_hash_hex);
+	const RNS::Bytes packed = pack_subscribe_request(hash, false);
+	// fixarray(2) ‖ bin8(16) ‖ false (§4.1 [channel, wake]).
+	TEST_ASSERT_EQUAL_size_t(1 + 2 + 16 + 1, packed.size());
+	TEST_ASSERT_EQUAL_UINT8(0x92, packed[0]);
+	TEST_ASSERT_EQUAL_UINT8(0xc4, packed[1]);
+	TEST_ASSERT_EQUAL_UINT8(16, packed[2]);
+	TEST_ASSERT_TRUE(packed.mid(3, 16) == hash);
+	TEST_ASSERT_EQUAL_UINT8(0xc2, packed[19]); // false
+}
+
+void testPackUnsubscribeRequest() {
+	const RNS::Bytes hash = fromHex(DacarFixtures::RFED_CHANNEL_CASES[0].channel_hash_hex);
+	const RNS::Bytes packed = pack_unsubscribe_request(hash);
+	// §4.1: bare bin(16) channel.
+	TEST_ASSERT_EQUAL_size_t(2 + 16, packed.size());
+	TEST_ASSERT_EQUAL_UINT8(0xc4, packed[0]);
+	TEST_ASSERT_EQUAL_UINT8(16, packed[1]);
+	TEST_ASSERT_TRUE(packed.mid(2, 16) == hash);
+}
+
+void testPackPublishRequest() {
+	const RNS::Bytes hash = fromHex(DacarFixtures::RFED_CHANNEL_CASES[0].channel_hash_hex);
+	const RNS::Bytes post("wrapped-post-bytes");
+
+	// Without a stamp the third element is nil (§4.2: a missing stamp is
+	// worth 0).
+	const RNS::Bytes plain = pack_publish_request(hash, post, RNS::Bytes());
+	TEST_ASSERT_EQUAL_UINT8(0x93, plain[0]); // fixarray(3)
+	TEST_ASSERT_EQUAL_UINT8(0xc4, plain[1]);
+	TEST_ASSERT_EQUAL_UINT8(16, plain[2]);
+	TEST_ASSERT_TRUE(plain.mid(3, 16) == hash);
+	TEST_ASSERT_EQUAL_UINT8(0xc0, plain[plain.size() - 1]); // nil
+
+	// With a stamp it is a 32-byte bin (umsgpack's bin8 form).
 	const uint8_t zeros[RFed::STAMP_SIZE] = {0};
 	const RNS::Bytes stamp(zeros, RFed::STAMP_SIZE);
-	const RNS::Bytes payload = channel_hash + inner_blob + stamp;
-	const SendPayload parsed = parse_send_payload(payload);
-	TEST_ASSERT_TRUE(parsed.channel_hash == channel_hash);
-	TEST_ASSERT_TRUE(parsed.inner_blob == inner_blob);
-	TEST_ASSERT_TRUE(parsed.stamp == stamp);
-	// A stampless payload is too short for the SEND form.
-	TEST_ASSERT_THROW(parse_send_payload(channel_hash + inner_blob), std::invalid_argument);
+	const RNS::Bytes stamped = pack_publish_request(hash, post, stamp);
+	TEST_ASSERT_EQUAL_UINT8(0x93, stamped[0]);
+	TEST_ASSERT_EQUAL_UINT8(0xc4, stamped[stamped.size() - 34]); // bin8 header
+	TEST_ASSERT_EQUAL_UINT8(32, stamped[stamped.size() - 33]);
+
+	// The whole request re-decodes to its parts.
+	MsgPack::Unpacker u;
+	TEST_ASSERT_TRUE(u.feed(stamped.data(), stamped.size()));
+	TEST_ASSERT_TRUE(u.isArray() && u.unpackArraySize() == 3);
+	MsgPack::bin_t<uint8_t> got_hash;
+	MsgPack::bin_t<uint8_t> got_post;
+	MsgPack::bin_t<uint8_t> got_stamp;
+	TEST_ASSERT_TRUE(u.deserialize(got_hash));
+	TEST_ASSERT_TRUE(u.deserialize(got_post));
+	TEST_ASSERT_TRUE(u.deserialize(got_stamp));
+	TEST_ASSERT_TRUE(RNS::Bytes(got_hash.data(), got_hash.size()) == hash);
+	TEST_ASSERT_TRUE(RNS::Bytes(got_post.data(), got_post.size()) == post);
+	TEST_ASSERT_TRUE(RNS::Bytes(got_stamp.data(), got_stamp.size()) == stamp);
+}
+
+void testPackDeliveryAnswers() {
+	// [true] — the §3.4 proof of delivery.
+	const RNS::Bytes ok = pack_delivery_accepted();
+	TEST_ASSERT_EQUAL_size_t(2, ok.size());
+	TEST_ASSERT_EQUAL_UINT8(0x91, ok[0]);
+	TEST_ASSERT_EQUAL_UINT8(0xc3, ok[1]);
+
+	// [false, "failed"] / [false, "invalid"] — the refusals that keep the
+	// post queued on the node for the next pull (§3.4).
+	const RNS::Bytes failed = pack_delivery_failed();
+	TEST_ASSERT_EQUAL_UINT8(0x92, failed[0]);
+	TEST_ASSERT_EQUAL_UINT8(0xc2, failed[1]); // false
+	MsgPack::Unpacker failed_u;
+	TEST_ASSERT_TRUE(failed_u.feed(failed.data(), failed.size()));
+	failed_u.unpackArraySize();
+	TEST_ASSERT_TRUE(failed_u.isBool() && failed_u.unpackBool() == false);
+	TEST_ASSERT_TRUE(failed_u.isStr() && failed_u.unpackString() == REFUSAL_FAILED);
+
+	const RNS::Bytes invalid = pack_delivery_invalid();
+	MsgPack::Unpacker invalid_u;
+	TEST_ASSERT_TRUE(invalid_u.feed(invalid.data(), invalid.size()));
+	invalid_u.unpackArraySize();
+	TEST_ASSERT_TRUE(invalid_u.isBool() && invalid_u.unpackBool() == false);
+	TEST_ASSERT_TRUE(invalid_u.isStr() && invalid_u.unpackString() == REFUSAL_INVALID);
+}
+
+// -- raw post packing (§4.2 pack_raw_post) --------------------------------------------------
+
+void testPackRawPostRoundtrips() {
+	const RFed::Channel channel = derive_channel("dacar.policy.v1");
+	RNS::Identity sender(false);
+	sender.load_private_key(derive_channel("dacar.test.sender").identity.get_private_key());
+	const RNS::Bytes payload("the-applications-own-bytes");
+
+	const RNS::Bytes post = pack_raw_post(channel.identity, sender, payload);
+	// Decrypting with the channel identity yields the RTID prelude and the
+	// payload behind it; the sender bundle is the sender's public key.
+	const RNS::Bytes plaintext = channel.identity.decrypt(post);
+	TEST_ASSERT_TRUE((bool)plaintext);
+	RNS::Bytes sender_pub;
+	const RNS::Bytes tail = verify_rtid_prelude(plaintext, sender_pub);
+	TEST_ASSERT_TRUE(tail == payload);
+	TEST_ASSERT_TRUE(sender_pub == sender.get_public_key());
 }
 
 // -- RTID prelude -------------------------------------------------------------------
@@ -177,62 +460,6 @@ void testVerifyRtidPrelude() {
 
 // -- client helpers (pure) ------------------------------------------------------------
 
-void testSignedChannelPayloadShape() {
-	const Channel channel = derive_channel("dacar.policy.v1");
-	RNS::Identity identity(false);
-	identity.load_private_key(channel.identity.get_private_key());
-	const RNS::Bytes payload = signed_channel_payload(identity, channel.channel_hash);
-	// fixarray(3) ‖ bin8(16) ‖ bin8(64) ‖ bin8(64).
-	TEST_ASSERT_EQUAL_size_t(1 + (2 + 16) + (2 + 64) + (2 + 64), payload.size());
-	TEST_ASSERT_EQUAL_UINT8(0x93, payload[0]);
-	TEST_ASSERT_EQUAL_UINT8(0xc4, payload[1]);
-	TEST_ASSERT_EQUAL_UINT8(16, payload[2]);
-	TEST_ASSERT_TRUE(payload.mid(3, 16) == channel.channel_hash);
-	// The signature is verifiable: re-sign and compare against the payload's
-	// third element.
-	const RNS::Bytes sig = payload.mid(3 + 16 + 2 + 64 + 2, 64);
-	TEST_ASSERT_TRUE(identity.validate(sig, channel.channel_hash));
-}
-
-void testDecodeSubscribeResponse() {
-	// Modern node: [true, 12].
-	MsgPack::Packer p;
-	p.packArraySize(2);
-	p.packBool(true);
-	p.pack<uint32_t>(12);
-	const SubscribeResult modern = decode_subscribe_response(RNS::Bytes(p.data(), p.size()));
-	TEST_ASSERT_TRUE(modern.ok);
-	TEST_ASSERT_TRUE(modern.has_stamp_cost);
-	TEST_ASSERT_EQUAL_size_t(12, modern.stamp_cost);
-
-	// Stamping disabled: [true, nil].
-	MsgPack::Packer nil_p;
-	nil_p.packArraySize(2);
-	nil_p.packBool(true);
-	nil_p.packNil();
-	const SubscribeResult disabled = decode_subscribe_response(RNS::Bytes(nil_p.data(), nil_p.size()));
-	TEST_ASSERT_TRUE(disabled.ok);
-	TEST_ASSERT_FALSE(disabled.has_stamp_cost);
-
-	// Refusal: [false, nil].
-	MsgPack::Packer no_p;
-	no_p.packArraySize(2);
-	no_p.packBool(false);
-	no_p.packNil();
-	const SubscribeResult refused = decode_subscribe_response(RNS::Bytes(no_p.data(), no_p.size()));
-	TEST_ASSERT_FALSE(refused.ok);
-
-	// Legacy node: a bare boolean.
-	MsgPack::Packer legacy_p;
-	legacy_p.packBool(true);
-	const SubscribeResult legacy = decode_subscribe_response(RNS::Bytes(legacy_p.data(), legacy_p.size()));
-	TEST_ASSERT_TRUE(legacy.ok);
-	TEST_ASSERT_FALSE(legacy.has_stamp_cost);
-
-	// Garbage and empty are refusals, not crashes.
-	TEST_ASSERT_FALSE(decode_subscribe_response(RNS::Bytes()).ok);
-	TEST_ASSERT_FALSE(decode_subscribe_response(RNS::Bytes("garbage")).ok);
-}
 
 int runUnityTests(void) {
 	UNITY_BEGIN();
@@ -241,11 +468,18 @@ int runUnityTests(void) {
 	RUN_TEST(testStampWorkblockMatchesCanonical);
 	RUN_TEST(testStampValuePinsLeadingZeroBits);
 	RUN_TEST(testGenerateChannelStampProducesValidatingStamps);
-	RUN_TEST(testParseFanoutPayload);
-	RUN_TEST(testParseSendPayload);
 	RUN_TEST(testVerifyRtidPrelude);
-	RUN_TEST(testSignedChannelPayloadShape);
-	RUN_TEST(testDecodeSubscribeResponse);
+	RUN_TEST(testDecodeNodeAnnounceMatchesStandard);
+	RUN_TEST(testDecodeHelloAnswer);
+	RUN_TEST(testDecodeAccepted);
+	RUN_TEST(testDecodePullPage);
+	RUN_TEST(testDecodeChannelDelivery);
+	RUN_TEST(testPackHelloRequest);
+	RUN_TEST(testPackSubscribeRequest);
+	RUN_TEST(testPackUnsubscribeRequest);
+	RUN_TEST(testPackPublishRequest);
+	RUN_TEST(testPackDeliveryAnswers);
+	RUN_TEST(testPackRawPostRoundtrips);
 	return UNITY_END();
 }
 

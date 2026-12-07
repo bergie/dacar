@@ -10,30 +10,19 @@
 
 namespace Dacar {
 
-	RFed::RfedPayload wrap_dacar_delta(
+	RFed::PackedPost wrap_dacar_delta(
 		const RNS::Identity& channel_identity,
 		const RNS::Identity& sender_identity,
 		const RNS::Bytes& delta,
 		size_t stamp_cost
 	) {
-		const RNS::Bytes channel_hash = channel_identity.hash();
-		const RNS::Bytes sender_pub = sender_identity.get_public_key();
-		const RNS::Bytes magic(RFed::MAGIC_RTID);
-		const RNS::Bytes plaintext = magic + sender_pub + delta;
-		const RNS::Bytes inner_blob = channel_identity.encrypt(plaintext);
-
-		RNS::Bytes stamp;
+		RFed::PackedPost packed;
+		packed.channel_hash = channel_identity.hash();
+		packed.post = RFed::pack_raw_post(channel_identity, sender_identity, delta);
 		if (stamp_cost > 0) {
-			stamp = RFed::generate_channel_stamp(channel_hash, inner_blob, stamp_cost);
+			packed.stamp = RFed::generate_channel_stamp(packed.channel_hash, packed.post, stamp_cost);
 		}
-
-		RFed::RfedPayload payload;
-		payload.channel_hash = channel_hash;
-		payload.channel_delivery_hash = RFed::delivery_hash_for(channel_identity);
-		payload.inner_blob = inner_blob;
-		payload.stamp = stamp;
-		payload.rfed_payload = channel_hash + inner_blob + stamp;
-		return payload;
+		return packed;
 	}
 
 	DecodedDacarDelta unwrap_dacar_delta(

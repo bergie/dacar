@@ -11,16 +11,17 @@
  * Dacar reuses the rfed RTID prelude but carries the raw Delta in place of
  * the LXMF tail:
  *
- *     plaintext    = "RTID"(4) ‖ sender_identity_pub(64) ‖ delta
- *     inner_blob   = EC_encrypt(channel_identity.X25519_pub, plaintext)
- *     rfed_payload = channel_hash(16) ‖ inner_blob ‖ stamp(32)?
+ *     post       = channel.encrypt("RTID"(4) ‖ sender_identity_pub(64) ‖ delta)
+ *     stamp      = the §4.2 post stamp, when the node asks a cost
  *
- * The Delta's own signature is the authenticity check at verify-on-ingest
- * (§11.2, DeltaReceiver::handle_push/apply_payload); the prelude's
+ * The post travels in the v3 /channel/publish request (`[channel, post,
+ * stamp]`) and in the §3.4 delivery push (`[channel, post]`). The Delta's
+ * own signature is the authenticity check at verify-on-ingest (§11.2,
+ * DeltaReceiver::handle_push/apply_payload); the prelude's
  * `sender_identity_pub` only identifies the transport sender. RFed treats
- * `inner_blob` opaquely, so this is a private agreement between Dacar
- * publishers and subscribers, invisible to the RFed nodes and to other RFed
- * channel applications (keyed by `channel_hash`).
+ * `post` opaquely, so this is a private agreement between Dacar publishers
+ * and subscribers, invisible to the RFed nodes and to other RFed channel
+ * applications (keyed by `channel_hash`).
  *
  * Wire-compatible with the Python (`dacar/transport/rfed_compact.py`) and
  * JavaScript (`src/transport/rfedSync.js`) implementations: the generic RTID
@@ -45,17 +46,19 @@ namespace Dacar {
 	/*
 	Wrap a §5.3 Delta in the Dacar compact inner format (§11.1.1).
 
-	Builds `plaintext = MAGIC_RTID ‖ sender_identity_pub(64) ‖ delta`,
-	EC-encrypts it to the channel identity, and frames it with the channel
-	hash + optional PoW stamp. The Delta's own Ed25519 signature (field [7])
-	is the authenticity check; no envelope signature is added, so this stays
-	well under the single-packet publish budget (399-byte payload ceiling
-	at the default 500 B MTU) for a typical Delta.
+	Builds the v3 raw post (RFed.md §4.2, pack_raw_post):
+	`post = channel.encrypt(MAGIC_RTID ‖ sender_identity_pub(64) ‖ delta)`,
+	and mines the §4.2 post stamp when `stamp_cost` is above 0. The Delta's
+	own Ed25519 signature (field [7]) is the authenticity check; no envelope
+	signature is added, so this stays well under the single-packet publish
+	budget for a typical Delta. The publish request carries the parts as the
+	standard's `[channel, post, stamp]` triple — RFed::pack_publish_request
+	frames it.
 
-	`stamp_cost` is the cached PoW stamp cost advertised by the node (from
-	the last RFedClient::subscribe). 0 means no stamp is appended.
+	`stamp_cost` is the node's announced post cost (RFedClient::stamp_cost).
+	0 means no stamp is made (the node asks none).
 	*/
-	RFed::RfedPayload wrap_dacar_delta(
+	RFed::PackedPost wrap_dacar_delta(
 		const RNS::Identity& channel_identity,
 		const RNS::Identity& sender_identity,
 		const RNS::Bytes& delta,

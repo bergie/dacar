@@ -61,4 +61,23 @@ namespace RFed {
 	*/
 	RNS::Bytes delivery_hash_for(const RNS::Identity& identity);
 
+	/*
+	Pack a raw post for `channel` (RFed.md §4.2, `pack_raw_post`): the app's
+	own `payload` behind the RTID prelude, EC-encrypted to the channel
+	identity —
+
+		post = channel_identity.encrypt("RTID" ‖ sender_pub(64) ‖ payload)
+
+	This is the exact wire form the node stores and fans out verbatim;
+	identical for the /channel/publish request and the §3.4 delivery push.
+	Raw posts are not signed: the prelude only identifies the sender, and any
+	authenticity guarantee is the inner format's own (e.g. Dacar's §5.3 Delta
+	signature, checked at verify-on-ingest).
+	*/
+	RNS::Bytes pack_raw_post(
+		const RNS::Identity& channel_identity,
+		const RNS::Identity& sender_identity,
+		const RNS::Bytes& payload
+	);
+
 }

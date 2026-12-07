@@ -1,11 +1,10 @@
 /*
- * rfed — Reticulum Federation channel client (wire-format constants).
+ * rfed — the RFed standard v3 wire-format constants.
  *
- * Mirrors the canonical wire format in RFed/SPEC.md ("CANONICAL WIRE FORMAT —
- * ULTIMATE AUTHORITY") and the Python `rfed.constants` module. These values
- * are protocol-invariant: any change silently breaks interoperability with the
- * Rust rfed reference node, the Python `rfed` package, and the JavaScript
- * `@reticulum/rfed` client.
+ * Mirrors the canonical RFed.md v3 standard ("the standard", spec/RFed.md in
+ * jrl290/RFed) and the Python `rfed.constants` module. These values are
+ * protocol-invariant: any change silently breaks interoperability with the
+ * Python `rfed` package and the JavaScript `@reticulum/rfed` client.
  *
  * This tree is deliberately standalone — it depends only on microReticulum
  * (and MsgPack for the client's request envelopes), never on the Dacar
@@ -18,6 +17,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace RFed {
 
@@ -31,61 +31,55 @@ namespace RFed {
 	// Length of an Identity public-key bundle (X25519 ‖ Ed25519).
 	constexpr size_t PUBLIC_KEY_LENGTH = 64;
 
-	// Length of a 16-byte channel/destination hash.
-	constexpr size_t HASH_LENGTH = 16;
-
 	// Byte length of the full RTID prelude: magic(4) ‖ sender_pub(64).
 	constexpr size_t PRELUDE_LENGTH = MAGIC_LENGTH + PUBLIC_KEY_LENGTH;
 
-	// Proof-of-work stamp expansion rounds for rfed channel messages.
-	//
-	// Deliberately 16 (LXMF propagation-node stamps use 1000, regular message
-	// stamps 3000). Bumping it silently invalidates every cached stamp_cost
-	// and every in-flight stamp — a protocol-version bump, never a patch.
+	// Length of a 16-byte channel/destination hash.
+	constexpr size_t HASH_LENGTH = 16;
+
+	// The RFed standard version this client speaks. A device uses only nodes
+	// whose announce says this version (RFed.md §2).
+	constexpr uint64_t VERSION = 3;
+
+	// The node's one RFed destination, under the node identity: links only
+	// ("heavy link for heavy use", RFed.md §2). Everything a device asks of a
+	// node travels on one Reticulum link to it (§3).
+	constexpr const char* APP_NAME = "rfed";
+	constexpr const char* LINK_ASPECT = "link";
+
+	// Request paths served on the link (RFed.md §3.3). A request is a
+	// Reticulum link request: a path, and one msgpack value as data.
+	constexpr const char* HELLO_PATH = "/hello";
+	constexpr const char* CHANNEL_SUBSCRIBE_PATH = "/channel/subscribe";
+	constexpr const char* CHANNEL_UNSUBSCRIBE_PATH = "/channel/unsubscribe";
+	constexpr const char* CHANNEL_PUBLISH_PATH = "/channel/publish";
+	constexpr const char* CHANNEL_PULL_PATH = "/channel/pull";
+
+	// The node's push of a new post to a device holding its link (RFed.md
+	// §3.4). The device's `[true]` answer is the proof of delivery; a refusal
+	// (`[false, reason]`) leaves the post queued for the next pull.
+	constexpr const char* CHANNEL_DELIVERY_PATH = "/channel/delivery";
+
+	// Proof-of-work stamp expansion rounds for rfed channel post stamps: the
+	// workblock of a post's stamp is 16 blocks of 256 bytes each (RFed.md
+	// §4.2). Bumping it silently invalidates every stamp — a protocol-version
+	// bump, never a patch.
 	constexpr size_t STAMP_EXPAND_ROUNDS = 16;
 
-	// Size in bytes of an LXMF proof-of-work stamp.
+	// Size in bytes of an rfed post stamp (an LXMF stamp).
 	constexpr size_t STAMP_SIZE = 32;
 
-	// Modern split rfed destination names (SPEC §2). All share the node
-	// identity: the destination is `rfed.<aspect>` under the node identity.
-	constexpr const char* CHANNEL_SUBSCRIBE_NAME = "rfed.channel.subscribe";
-	constexpr const char* CHANNEL_UNSUBSCRIBE_NAME = "rfed.channel.unsubscribe";
-	constexpr const char* CHANNEL_PUBLISH_NAME = "rfed.channel.publish";
-	constexpr const char* CHANNEL_PULL_NAME = "rfed.channel.pull";
+	// A post of more bytes than this is refused `too_large` (RFed.md §4.2).
+	constexpr size_t POST_BYTES = 1000000;
 
-	// The client's own inbound delivery destination name.
-	constexpr const char* DELIVERY_NAME = "rfed.delivery";
-
-	// Request paths served on the channel destinations.
-	constexpr const char* SUBSCRIBE_PATH = "/rfed/subscribe";
-	constexpr const char* UNSUBSCRIBE_PATH = "/rfed/unsubscribe";
-	constexpr const char* PULL_PATH = "/rfed/pull";
-
-	// Maximum publish payload size sent as a single fire-and-forget DATA
-	// packet (the threshold between the DATA and Resource publish paths —
-	// the node ingests both identically).
-	//
-	// rfed-python's constant for this is 431 ("the link MDU at the default
-	// 500 B RNS MTU"), but that does not fit a plain tokenized destination
-	// packet on either stack: the Token envelope adds ~99 bytes over the
-	// PKCS7-padded payload (ephemeral pubkey 32 ‖ iv 16 ‖ hmac 32 + 18-byte
-	// packet header + destination hash), so a 431-byte payload packs to 531
-	// bytes and throws at pack time — in Python RNS just as in
-	// microReticulum (verified byte-for-byte identical packing on both).
-	// The largest payload that packs to raw ≤ 500 is 399 bytes; this
-	// constant uses a clean 16-byte-block-multiple below that.
-	constexpr size_t PUBLISH_DATA_PACKET_MAX = 384;
-
-	// The rfed-protocol constant, kept for wire-behaviour parity with the
-	// Python/JS clients (see PUBLISH_DATA_PACKET_MAX above for why the C++
-	// client routes everything above 384 bytes through the Resource path).
-	constexpr size_t PUBLISH_DATA_MAX = 431;
-
-	// Smallest rfed node error code (0xF0 ERROR_NO_IDENTITY — the link could
-	// not be authenticated, re-identify on a fresh link; 0xF4
-	// ERROR_INVALID_DATA — malformed request).
-	constexpr int PULL_ERROR_CODE_MIN = 0xF0;
+	// Refusal reasons a node answers a device request with (RFed.md §3.3);
+	// the ones this client surfaces as exceptions.
+	constexpr const char* REFUSAL_NO_IDENTITY = "no_identity";
+	constexpr const char* REFUSAL_NO_HELLO = "no_hello";
+	constexpr const char* REFUSAL_INVALID = "invalid";
+	constexpr const char* REFUSAL_FAILED = "failed";
+	constexpr const char* REFUSAL_STAMP_INVALID = "stamp_invalid";
+	constexpr const char* REFUSAL_TOO_LARGE = "too_large";
 
 	// Default request round-trip timeout in seconds.
 	constexpr double DEFAULT_REQUEST_TIMEOUT = 15.0;
