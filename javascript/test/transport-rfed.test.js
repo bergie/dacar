@@ -12,7 +12,7 @@ import { packHlc, physicalNowMs } from "../src/hlc.js";
 import { RFED_TOPIC } from "../src/naming.js";
 import { StateVector } from "../src/crdt.js";
 import { Keyring } from "../src/verifier.js";
-import { DeltaReceiver } from "../src/delta.js";
+import { BudgetExhausted, DeltaReceiver } from "../src/delta.js";
 import { RfedDeltaSync } from "../src/transport/rfedSync.js";
 
 const HASHER = new NamespaceHasher(Uint8Array.from({ length: 32 }, (_, i) => i));
@@ -176,12 +176,79 @@ describe("RfedDeltaSync (§11.1, compact inner format, RFed v3 session)", () => 
     await sync.listen();
 
     // A stray lxmf-kind delivery (shouldn't happen on a raw channel, but the
-    // guard must not crash or apply it).
-    /** @type {any} */ (client.onMessage)({ kind: "lxmf" });
+    // guard must not crash or apply it). Resolves true: the node need not
+    // keep what this device cannot interpret.
+    assert.equal(
+      await /** @type {any} */ (client.onMessage)({ kind: "lxmf" }),
+      true,
+    );
     for (let i = 0; i < 10 && state.size !== 0; i++) {
       await new Promise((r) => setTimeout(r, 5));
     }
     assert.equal(state.size, 0);
+  });
+
+  it("listen refuses the push on budget exhaustion (defer, never drop)", async () => {
+    // RFed §3.4: a handler that resolves `false` is the client's signal to
+    // answer the push `[false, "failed"]`, so the node keeps the post queued
+    // for the next pull.
+    const client = new FakeRFedClient();
+    const sync = new RfedDeltaSync({
+      receiver: /** @type {any} */ ({
+        applyPayload: () => Promise.reject(new BudgetExhausted("verification budget exhausted")),
+      }),
+      client,
+    });
+    await sync.listen();
+
+    const delta = (await makeOp(issuer, [sender])).toPayload();
+    assert.equal(
+      await /** @type {any} */ (client.onMessage)({ kind: "raw", payload: new Uint8Array(delta) }),
+      false,
+    );
+  });
+
+  it("listen refuses the push on an unexpected failure (defer, never lose)", async () => {
+    const client = new FakeRFedClient();
+    const sync = new RfedDeltaSync({
+      receiver: /** @type {any} */ ({
+        applyPayload: () => Promise.reject(new Error("boom")),
+      }),
+      client,
+    });
+    await sync.listen();
+
+    const delta = (await makeOp(issuer, [sender])).toPayload();
+    assert.equal(
+      await /** @type {any} */ (client.onMessage)({ kind: "raw", payload: new Uint8Array(delta) }),
+      false,
+    );
+  });
+
+  it("listen accepts the push on success and on a forged (swallowed) Delta", async () => {
+    // RFed §3.4: a kept post — and a forged payload dropped in place — both
+    // answer `[true]`, so the node never re-delivers them.
+    const { state, rx } = receiver();
+    const client = new FakeRFedClient();
+    const sync = new RfedDeltaSync({ receiver: rx, client });
+    await sync.listen();
+
+    const delta = (await makeOp(issuer, [sender])).toPayload();
+    assert.equal(
+      await /** @type {any} */ (client.onMessage)({ kind: "raw", payload: new Uint8Array(delta) }),
+      true,
+    );
+    for (let i = 0; i < 50 && state.size === 0; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(state.size, 1);
+
+    const forged = new Uint8Array(delta);
+    forged[forged.length - 1] ^= 0xff; // flip a bit in the signature
+    assert.equal(
+      await /** @type {any} */ (client.onMessage)({ kind: "raw", payload: forged }),
+      true,
+    );
   });
 
   it("pull unwraps queued raw posts and applies their Deltas (verify-on-ingest)", async () => {

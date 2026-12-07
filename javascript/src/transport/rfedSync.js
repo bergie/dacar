@@ -236,19 +236,30 @@ export class RfedDeltaSync {
     }
     const receiver = this._receiver;
     this._client.onMessage = async (decoded) => {
-      if (decoded?.kind !== "raw") return; // not a raw channel payload
+      if (decoded?.kind !== "raw") return true; // not a raw channel payload — nothing to keep
 
       await this._rememberSender(decoded);
 
-      // The client does not await the callback; run applyPayload without
-      // leaving an unhandled rejection (it swallows malformed payloads
-      // itself). §7.4: a budget-exhausted rejection is a DEFER, not a drop —
-      // the rfed node keeps the post queued for the next pull.
-      Promise.resolve(receiver.applyPayload(decoded.payload)).catch((error) => {
+      // RFed §3.4: only the push's `[true]` answer proves delivery — a refusal
+      // keeps the post queued on the node for the next pull. Resolve `false`
+      // whenever the post was not kept: a §7.4 budget exhaustion defers it, as
+      // does any unexpected failure (recover both via `pull`). A payload that
+      // `applyPayload` swallowed (malformed/forged) is dropped for good —
+      // `[true]` stops the node re-delivering it.
+      // NOTE: @reticulum/rfed 0.11 does not await the callback and ignores its
+      // return value (it answers `[true]` once the post decodes), so the
+      // refusal below only takes effect with a client that honors it.
+      try {
+        await receiver.applyPayload(decoded.payload);
+        return true;
+      } catch (error) {
         if (error instanceof BudgetExhausted) {
           console.warn(`dacar: ${error.message} — fanout delta deferred (recover via pull, §7.4)`);
+        } else {
+          console.warn(`dacar: fanout delta deferred after ${error} (recover via pull, §7.4)`);
         }
-      });
+        return false;
+      }
     };
   }
 

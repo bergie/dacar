@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `RfedDeltaSync.listen`'s fanout handler now answers the RFed §3.4 push contract correctly: the handler returns `False` on a §7.4 `BudgetExhausted` (and on any unexpected failure), which the `rfed` client answers `[false, "failed"]` so the node keeps the post queued for the next `pull` — previously it returned `None` (answered `[true]`, proof of delivery), so a budget-deferred post was lost despite the §7.4 never-drop rule; the old comment claiming the node keeps the post queued for a `None` return was wrong (found against rfed 1.0.1, jrl290/RFed#2). A payload that `apply_payload` swallowed (malformed/forged) still answers `True`, so the node never re-delivers it.
 
+### Fixed (JavaScript)
+
+- `RfedDeltaSync.listen`'s fanout handler now resolves `false` on a §7.4 `BudgetExhausted` (and on any unexpected failure) — the RFed §3.4 refusal that tells the node to keep the post queued for the next `pull` — and `true` on success and on a forged payload dropped in place, instead of fire-and-forgetting the result and always leaving the push unanswered-with-success (jrl290/RFed#2, mirroring the Python fix). NOTE: `@reticulum/rfed` 0.11 does not await the callback and answers `[true]` as soon as the post decodes, so the refusal only takes effect once the client honors the handler's return value (upstream reticulum-js); until then this documents intent and keeps the adapter correct against a fixed client.
+
 ## [1.9.0] - 2026-12-05
 
 ### Changed (Python)
