@@ -20,9 +20,15 @@ endif()
 option(DACAR_BUILD_TESTS "Build Unity test suites under test/" ON)
 
 # Pinned microReticulum revision this port was developed against (work doc #16
-# risk mitigation: pin against upstream 0.5.x API churn).
+# risk mitigation: pin against upstream API churn).
+#
+# bergie/microreticulum integration/volvelle: RNS 1.6.2 proof-of-work stamps
+# (announces, path requests and link requests; unstamped ones are dropped by
+# stamp-enforcing peers — mandated by RNS 1.6.2), link-cost advertisement and
+# the request/link API the RFed v3 client needs. Track upstream until the
+# branch lands in a release.
 set(DACAR_MICRORETICULUM_GIT_TAG
-    "40fa628809d57140180c1c833559ab96fec992c1"
+    "f6fba8b2c11415983d6a82b3688b007774a753dd"
     CACHE STRING "microReticulum git revision to build against")
 
 # Local-checkout override for microReticulum (mirrors microReticulum's own
@@ -59,7 +65,7 @@ if(DACAR_MICRORETICULUM_SOURCE_DIR AND IS_DIRECTORY "${DACAR_MICRORETICULUM_SOUR
 else()
     message(STATUS "Fetching microReticulum ${DACAR_MICRORETICULUM_GIT_TAG}")
     FetchContent_Declare(microreticulum
-        GIT_REPOSITORY https://github.com/attermann/microReticulum.git
+        GIT_REPOSITORY https://github.com/bergie/microreticulum.git
         GIT_TAG        ${DACAR_MICRORETICULUM_GIT_TAG}
     )
 endif()

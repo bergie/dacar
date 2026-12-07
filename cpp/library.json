@@ -21,7 +21,7 @@
 	[
 		{
 			"name": "microReticulum",
-			"version": "https://github.com/attermann/microReticulum.git#40fa628809d57140180c1c833559ab96fec992c1"
+			"version": "https://github.com/bergie/microreticulum.git#f6fba8b2c11415983d6a82b3688b007774a753dd"
 		},
 		{
 			"name": "microStore",
