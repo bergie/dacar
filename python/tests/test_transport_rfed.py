@@ -24,6 +24,7 @@ import unittest
 import RNS
 
 from dacar import Action, DeltaReceiver, Keyring, Operation, StateVector, Tuple
+from dacar.delta import BudgetExhausted
 from dacar.hlc import pack, physical_now_ms
 from dacar.namespace import HASH_SIZE, NamespaceHasher, SALT_SIZE
 from dacar.naming import RFED_TOPIC
@@ -217,6 +218,58 @@ class RfedDeltaSyncTest(unittest.TestCase):
         client.on_message(_Post(kind="lxmf", payload=None))
 
         self.assertEqual(len(state), 0)
+
+    # -- §3.4 push refusal: the handler's return decides the node's queue -----
+
+    def test_listen_refuses_push_on_budget_exhaustion(self):
+        """§7.4 + RFed §3.4: a budget-exhausted handler returns ``False``, the
+        client's signal to answer the push ``[false, "failed"]`` so the node
+        keeps the post queued for the next pull (defer, never drop)."""
+        state, rx = self._receiver()
+
+        class _OutOfBudget:
+            def apply_payload(self, payload):
+                raise BudgetExhausted("verification budget exhausted")
+
+        client = _FakeRFedClient(self.identity)
+        sync = RfedDeltaSync(receiver=_OutOfBudget(), client=client)  # type: ignore[arg-type]
+        sync.listen()
+
+        delta = _op(self.issuer, signer=self.identity.sig_prv).to_payload()
+        self.assertIs(client.on_message(_Post(kind="raw", payload=delta)), False)
+        self.assertEqual(len(state), 0)
+
+    def test_listen_refuses_push_on_unexpected_failure(self):
+        """RFed §3.4: an unexpected handler failure also refuses the push so
+        the post stays queued instead of being lost — a permanently unreadable
+        post is dropped by the pull drain instead."""
+
+        class _Broken:
+            def apply_payload(self, payload):
+                raise RuntimeError("boom")
+
+        client = _FakeRFedClient(self.identity)
+        sync = RfedDeltaSync(receiver=_Broken(), client=client)  # type: ignore[arg-type]
+        sync.listen()
+
+        delta = _op(self.issuer, signer=self.identity.sig_prv).to_payload()
+        self.assertIs(client.on_message(_Post(kind="raw", payload=delta)), False)
+
+    def test_listen_accepts_push_on_success_and_forged(self):
+        """RFed §3.4: a kept post answers ``[true]`` (proof of delivery). A
+        forged payload that apply_payload swallowed is dropped for good —
+        also ``[true]``, so the node never re-delivers it."""
+        state, rx = self._receiver()
+        client = _FakeRFedClient(self.identity)
+        sync = RfedDeltaSync(receiver=rx, client=client)
+        sync.listen()
+
+        delta = _op(self.issuer, signer=self.identity.sig_prv).to_payload()
+        self.assertIs(client.on_message(_Post(kind="raw", payload=delta)), True)
+
+        forged = bytearray(delta)
+        forged[-1] ^= 0xFF
+        self.assertIs(client.on_message(_Post(kind="raw", payload=bytes(forged))), True)
 
     # -- §11.1 pull: unwraps queued posts and applies their Deltas ------------
 

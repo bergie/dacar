@@ -175,28 +175,46 @@ class RfedDeltaSync:
         :meth:`DeltaReceiver.apply_payload`, which authenticates it by
         signature and swallows any malformed/forged payload so a bad message
         can never crash the transport or mutate state.
+
+        RFed §3.4: only the push's ``[true]`` answer is proof of delivery — a
+        refusal keeps the post queued on the node for the next pull. The
+        handler therefore returns ``False`` (the client answers
+        ``[false, "failed"]``) whenever it could not keep the post:
+        a §7.4 budget exhaustion defers it, as does any unexpected failure —
+        recover both via the offline catch-up drain (:meth:`pull`). A payload
+        that :meth:`~DeltaReceiver.apply_payload` swallowed (malformed/forged)
+        is dropped for good: answering ``[true]`` stops the node re-delivering
+        it.
         """
         if self._receiver is None:
             raise RuntimeError("RfedDeltaSync.listen requires a receiver")
         receiver = self._receiver
 
-        def on_message(post: Any) -> None:
+        def on_message(post: Any) -> bool:
             if getattr(post, "kind", None) != "raw":
-                return  # not a raw channel payload
+                return True  # not a raw channel payload — nothing to keep
 
             self._remember_sender(post)
 
             try:
                 receiver.apply_payload(post.payload)
             except BudgetExhausted as exc:
-                # §7.4 node-level budget: defer, never drop. The rfed node
-                # keeps the post queued for the next pull when the push is
-                # not confirmed; recover via the offline catch-up drain.
+                # §7.4 node-level budget: defer, never drop. Refusing the push
+                # answers it [false, "failed"] (RFed §3.4), so the rfed node
+                # keeps the post queued for the next pull — recover via the
+                # offline catch-up drain.
                 print(f"dacar: {exc} — fanout delta deferred (recover via pull, §7.4)", file=sys.stderr)
-            except Exception:
-                # A malformed/forged fanout payload is dropped, not fatal —
-                # matches DeltaReceiver.apply_payload's own swallow contract.
-                pass
+                return False
+            except Exception as exc:
+                # An unexpected failure is a defer too: refuse the push so the
+                # post stays queued instead of being lost (RFed §3.4). A post
+                # that is permanently unreadable is dropped by the pull drain.
+                print(f"dacar: fanout delta deferred after {exc!r} (recover via pull, §7.4)", file=sys.stderr)
+                return False
+            # apply_payload swallowed any malformed/forged payload itself, so
+            # reaching here means the post was kept or deliberately dropped —
+            # either way the node need not send it again.
+            return True
 
         self._client.on_message = on_message
 

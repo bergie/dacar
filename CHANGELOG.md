@@ -5,6 +5,12 @@ All notable changes to Dacar will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed (Python)
+
+- `RfedDeltaSync.listen`'s fanout handler now answers the RFed §3.4 push contract correctly: the handler returns `False` on a §7.4 `BudgetExhausted` (and on any unexpected failure), which the `rfed` client answers `[false, "failed"]` so the node keeps the post queued for the next `pull` — previously it returned `None` (answered `[true]`, proof of delivery), so a budget-deferred post was lost despite the §7.4 never-drop rule; the old comment claiming the node keeps the post queued for a `None` return was wrong (found against rfed 1.0.1, jrl290/RFed#2). A payload that `apply_payload` swallowed (malformed/forged) still answers `True`, so the node never re-delivers it.
+
 ## [1.9.0] - 2026-12-05
 
 ### Changed (Python)
