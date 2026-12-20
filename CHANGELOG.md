@@ -5,6 +5,12 @@ All notable changes to Dacar will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Relicensed the specification (`SPEC.md`) from EUPL-1.2 to CC0-1.0 (public domain dedication), so the protocol can be adopted without license encumbrance. The reference implementations remain EUPL-1.2 (`pyproject.toml`, `jsr.json`, `library.json` unchanged).
+
 ## [1.9.1] - 2026-12-10
 
 ### Fixed (Python)

@@ -1,6 +1,6 @@
 # Specification: Dacar (Decentralized Access Control for Reticulum)
 **Version:** 1.0
-**License:** EUPL-1.2
+**License:** CC0-1.0
 **Dependencies:** Reticulum Network Stack (RNS), LWW-Element-Set CRDT, MessagePack
 ## 1. Introduction
 In traditional applications, access control is implemented using static lists of allowed identities provided via configuration files or central servers. This approach fails to scale across distributed mesh networks, lacking support for granular permissions, asynchronous delegation, and secure revocation when devices are offline.

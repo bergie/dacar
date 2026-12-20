@@ -119,7 +119,7 @@ make test
 
 ## License
 
-EUPL-1.2
+The specification (`SPEC.md`) is dedicated to the public domain under [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/). The reference implementations are licensed under the EUPL-1.2.
 
 ## Acknowledgements
 
